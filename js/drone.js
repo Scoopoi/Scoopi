@@ -1,9 +1,16 @@
 // Drone-analyse: find karper i overfladen på et billede eller en video-frame.
 // Alt kører lokalt i browseren. Videoen uploades ikke nogen steder.
 import * as db from './db.js';
-import { esc, uid, today, datoTekst, toast, fmt } from './util.js';
-import { DRONER, parseSRT, vedTid, lasBilledeData, meterPrPixel, pixelTilGps, afstand } from './dji.js';
+import { esc, uid, today, datoTekst, toast, fmt, nu, gyldigTid } from './util.js';
+import { DRONER, parseSRT, vedTid, lasBilledeData, meterPrPixel, pixelTilGps, gpsTilPixel, afstand, fraMeter } from './dji.js';
 import * as sokort from './sokort.js';
+import * as spotsSide from './spots.js';
+import * as varmekort from './varmekort.js';
+import { hentSpots, gemSpot } from './spots.js';
+import { klassificer, andele, findSpots, tegnOverlay, tegnSpots, tjekFoderplads, STANDARD as GRODE_STD } from './grode.js';
+import { placer, bevægelse, vælgTider, tegnMosaik, pilXY } from './mosaik.js';
+import { lasExif } from './exif.js';
+import { hentManglende } from './vejr.js';
 import { kandidater } from './karpefinder.js';
 import { sandsynlighed, tærskel } from './karpemodel.js';
 
@@ -20,6 +27,7 @@ export { STR };
 const droneValg = () => { try { return localStorage.getItem('drone-model') || 'mini3pro'; } catch { return 'mini3pro'; } };
 
 export async function mount(view) {
+  hentManglende().then((n) => { if (n && view.isConnected && (fane === 'varme' || fane === 'tael') && !state && !flyvning) mount(view); });
   const trips = await db.getAll('trips');
   const gemte = (await db.getAll('drone')).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const gemteSteder = gemte.map((d) => d.place);
@@ -29,11 +37,15 @@ export async function mount(view) {
     <div class="seg subtabs">
       <label><input type="radio" name="dfane" value="tael" ${fane === 'tael' ? 'checked' : ''}><span>🔍 Tæl karper</span></label>
       <label><input type="radio" name="dfane" value="kort" ${fane === 'kort' ? 'checked' : ''}><span>🗺️ Søkort</span></label>
+      <label><input type="radio" name="dfane" value="spots" ${fane === 'spots' ? 'checked' : ''}><span>📏 Spots</span></label>
+      <label><input type="radio" name="dfane" value="varme" ${fane === 'varme' ? 'checked' : ''}><span>🔥 Hvor står de?</span></label>
     </div>
     <div id="dview"></div>`;
   view.querySelectorAll('input[name=dfane]').forEach((r) => r.onchange = () => { fane = r.value; mount(view); });
   const dv = view.querySelector('#dview');
   if (fane === 'kort') { await sokort.mount(dv, gemte); return; }
+  if (fane === 'spots') { await spotsSide.mount(dv); return; }
+  if (fane === 'varme') { await varmekort.mount(dv, gemte); return; }
   dv.innerHTML = `
     <section class="card">
       <h2>Tæl karper fra drone</h2>
@@ -60,9 +72,9 @@ export async function mount(view) {
         </div>
         <div class="fly">
           <h3>🎬 Gennemgå hele overflyvningen</h3>
-          <p class="muted small">Appen tager et billede med jævne mellemrum, leder efter karper og måler dem ud fra højden i .SRT-filen. Bagefter retter du fundene.</p>
+          <p class="muted small">Appen trækker billeder ud af videoen, leder efter karper og måler dem ud fra højden i .SRT-filen. Med <b>Hele søen</b> vælges billederne, så de overlapper – så kan appen se, hvilke fisk der <b>flytter sig</b> (og hvilken vej), og lægge billederne sammen til ét søkort.</p>
           <div class="row-btns">
-            <label class="small">Et billede hvert <select id="fly-int"><option value="1">1 sek</option><option value="2" selected>2 sek</option><option value="3">3 sek</option><option value="5">5 sek</option></select></label>
+            <label class="small">Billeder: <select id="fly-int"><option value="auto" selected>Hele søen med overlap (kræver .SRT)</option><option value="1">Hvert 1. sek</option><option value="2">Hvert 2. sek</option><option value="3">Hvert 3. sek</option><option value="5">Hvert 5. sek</option></select></label>
             <button type="button" id="fly-start">▶ Analysér videoen</button>
             <button type="button" class="ghost sm" id="fly-stop" hidden>Stop</button>
           </div>
@@ -75,7 +87,13 @@ export async function mount(view) {
 
     <section class="card" id="ana" hidden>
       <h2>Resultat: <b id="n-sikre">0</b> sikre · <span class="blaa"><b id="n-maaske">0</b> måske</span></h2>
-      <p class="muted small">Tallene ved ringene er længden i cm. Appens fund er <span class="blaa"><b>måske</b></span> (blå). Tryk på en markering: <b>måske → sikker → fjernet</b>. Tryk et tomt sted for at tilføje en sikker karpe. <span hidden id="count"></span></p>
+      <p class="muted small">Tallene ved ringene er længden i cm. Appens fund er <span class="blaa"><b>måske</b></span> (blå). <span class="groen">Grøn pil</span> = fisken har flyttet sig mellem to billeder (retningen den svømmer). <span hidden id="count"></span></p>
+      <div class="seg" id="tryk-tilstand">
+        <label><input type="radio" name="tryk" value="karpe" checked><span>🐟 Karpe</span></label>
+        <label><input type="radio" name="tryk" value="foder"><span>🎯 Foderplads</span></label>
+        <label><input type="radio" name="tryk" value="spot"><span>📍 Spot</span></label>
+      </div>
+      <p class="muted small" id="tryk-hjaelp"></p>
       <p class="advarsel" id="for-mange" hidden>⚠️ Meget mange fund. Sæt <b>karpens længde</b> under "Justér søgningen" (træk til den gule ellipse passer med en karpe), eller skriv <b>flyvehøjden</b> under "Målestok og position".</p>
       <div class="row-btns" id="fly-nav" hidden>
         <button type="button" class="ghost sm" id="fly-forr">◀ Forrige</button>
@@ -85,6 +103,19 @@ export async function mount(view) {
       <div class="geo" id="geo"></div>
       <div class="sizes" id="sizes"></div>
       <div class="canvas-wrap"><canvas id="cv"></canvas></div>
+      <div id="fp-res" class="fp-res" hidden></div>
+      <div class="row" id="fp-r-row" hidden><label>Foderpladsens radius: <b id="fp-r-v"></b><input type="range" id="fp-r" min="1" max="15" value="3" step="0.5"></label></div>
+
+      <details class="tune" id="grode-boks">
+        <summary>🌿 Grøde, bund og grødefrie spots</summary>
+        <label class="check"><input type="checkbox" id="vis-grode"> Vis grøde og bund på billedet</label>
+        <label>Grøde: <b id="g-grode-v"></b><input type="range" id="g-grode" min="0" max="100" value="${GRODE_STD.grode}"></label>
+        <label>Lys bund: <b id="g-bund-v"></b><input type="range" id="g-bund" min="0" max="100" value="${GRODE_STD.bund}"></label>
+        <label>Bred / land: <b id="g-bred-v"></b><input type="range" id="g-bred" min="0" max="100" value="${GRODE_STD.bred}"></label>
+        <label>Mindste spot: <b id="g-min-v"></b><input type="range" id="g-min" min="1" max="40" value="${GRODE_STD.minM2}"></label>
+        <p class="muted small">Grøn = grøde, gul = lys bund eller lyst/uklart vand, brun = bred. Træk i skyderne, til farverne passer med det, du ser. Grødefrie spots er huller med åbent vand omgivet af grøde – nummereret efter størrelse.</p>
+        <div id="grode-res"></div>
+      </details>
 
       <details class="tune">
         <summary>Målestok og position</summary>
@@ -115,7 +146,9 @@ export async function mount(view) {
         <div class="row">
           <label>Sted <input type="text" name="place" list="d-steder" placeholder="Fx Vallensbæk Sø" autocomplete="off"></label>
           <label>Dato <input type="date" name="date" value="${today()}"></label>
+          <label>Kl. <input type="text" data-tid name="kl" placeholder="Fx 14:30"></label>
         </div>
+        <p class="muted small">Kl. bruges til vejret, så appen kan lære, hvor karperne står i forskelligt vejr (🔥 Hvor står de?).</p>
         <datalist id="d-steder">${steder.map((s) => `<option value="${esc(s)}">`).join('')}</datalist>
         <label>Note (valgfri) <input type="text" name="note" placeholder="Fx nordlige bred, kl. 14"></label>
         <div class="actions">
@@ -135,12 +168,24 @@ export async function mount(view) {
 }
 
 function item(d) {
+  if (d.type === 'mosaik') return `
+    <li data-id="${d.id}">
+      <img alt="" data-img="${d.id}">
+      <div>
+        <b>🧩 Søkort-mosaik</b> · ${d.count} karper${d.bevæger ? ` · ${d.bevæger} svømmer` : ''}${d.bounds ? ' <span class="tag">📍 på søkort</span>' : ''}<br>
+        <span class="muted small">${esc(d.place || 'Uden sted')} · ${datoTekst(d.date)}${d.kl ? ` kl. ${d.kl}` : ''} · ${d.billeder} billeder</span>
+        <div class="row-btns"><button type="button" class="ghost sm" data-open="${d.id}">Vis</button>
+        <button type="button" class="ghost sm danger" data-del="${d.id}">Slet</button></div>
+      </div>
+    </li>`;
   return `
     <li data-id="${d.id}">
       <img alt="" data-img="${d.id}">
       <div>
         <b>${d.count} karper</b> <span class="muted small">(estimat)</span>${d.geo ? ' <span class="tag">📍 på søkort</span>' : ''}<br>
-        <span class="muted small">${esc(d.place || 'Uden sted')} · ${datoTekst(d.date)}</span>
+        <span class="muted small">${esc(d.place || 'Uden sted')} · ${datoTekst(d.date)}${d.kl ? ` kl. ${d.kl}` : ''}</span>
+        ${d.grode?.spots?.length ? `<br><span class="small">🌿 ${d.grode.spots.length} grødefri${d.grode.spots.length > 1 ? 'e' : 't'} spot${d.grode.spots.length > 1 ? 's' : ''} · grøde ${Math.round((d.grode.andele?.grode || 0) * 100)} %</span>` : ''}
+        ${d.foder ? `<br><span class="small">🎯 Foderplads: ${d.foder.sikre + d.foder.maaske} karper, ${d.foder.lyst} % lyst vand</span>` : ''}
         ${d.note ? `<br><span class="small">${esc(d.note)}</span>` : ''}
         <div class="row-btns"><button type="button" class="ghost sm" data-open="${d.id}">Vis</button>
         <button type="button" class="ghost sm danger" data-del="${d.id}">Slet</button></div>
@@ -196,8 +241,9 @@ function bindUpload(view) {
     if (f.type.startsWith('image/')) {
       $('#video-wrap').hidden = true;
       const meta = await lasBilledeData(f).catch(() => null);
+      const exif = await lasExif(f).catch(() => null);
       const img = new Image();
-      img.onload = () => { kilde = { type: 'billede', meta }; analyseFra(view, img, img.naturalWidth, img.naturalHeight); URL.revokeObjectURL(img.src); };
+      img.onload = () => { kilde = { type: 'billede', meta: meta ? { ...meta, dato: exif?.date || null, kl: exif?.time || null } : exif?.date ? { dato: exif.date, kl: exif.time } : null }; analyseFra(view, img, img.naturalWidth, img.naturalHeight); URL.revokeObjectURL(img.src); };
       img.onerror = () => visFejl('Billedet kunne ikke åbnes.');
       img.src = URL.createObjectURL(f);
     } else {
@@ -228,13 +274,20 @@ function bindUpload(view) {
   $('#fly-start').onclick = async () => {
     if (!video.videoWidth || !video.duration) { visFejl('Videoen er ikke klar endnu.'); return; }
     stop = false;
-    const trin = +$('#fly-int').value, prog = $('#fly-prog'), txt = $('#fly-txt');
+    const valg = $('#fly-int').value, prog = $('#fly-prog'), txt = $('#fly-txt');
     $('#fly-start').disabled = true; $('#fly-stop').hidden = false; prog.hidden = false;
     if (!srt) txt.textContent = 'Uden .SRT-fil kender appen ikke højden – størrelser kræver, at du skriver flyvehøjden bagefter.';
     flyvning = { billeder: [] };
-    const tider = []; for (let t = 0.5; t < video.duration; t += trin) tider.push(t);
     const w0 = video.videoWidth, h0 = video.videoHeight, sc = Math.min(1, MAX_W / w0);
     const w = Math.round(w0 * sc), h = Math.round(h0 * sc);
+    const model0 = DRONER.find((d) => d.id === droneValg()) || DRONER[0];
+    let tider = [];
+    if (valg === 'auto' && srt?.length) tider = vælgTider(srt, video.duration, w, h, (e) => (e.alt ? meterPrPixel(e.alt, model0.hfov, w0) / sc : null), vedTid);
+    else {
+      const trin = valg === 'auto' ? 1 : +valg;
+      if (valg === 'auto') txt.textContent = 'Uden .SRT-fil tages et billede hvert sekund.';
+      for (let t = 0.5; t < video.duration; t += trin) tider.push(t);
+    }
     const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
     const ctx = cv.getContext('2d', { willReadFrequently: true });
     const model = DRONER.find((d) => d.id === droneValg()) || DRONER[0];
@@ -255,8 +308,23 @@ function bindUpload(view) {
       txt.textContent = `Billede ${k + 1} af ${tider.length} · ${flyvning.billeder.reduce((s2, b) => s2 + b.markers.length, 0)} mulige karper indtil nu`;
       await new Promise((ok) => setTimeout(ok, 0)); // lad skærmen opdatere
     }
+    // Læg billederne sammen og find fisk, der flytter sig
+    flyvning.info = null;
+    if (flyvning.billeder.length > 1) {
+      txt.textContent = 'Lægger billederne sammen og leder efter fisk, der flytter sig …';
+      prog.value = 0;
+      try {
+        flyvning.info = await placer(flyvning.billeder, { fremskridt: (f) => { prog.value = Math.round(f * 100); } });
+        // Brug de forbedrede positioner og retninger på hvert billede (søkort, spots, grøde)
+        if (flyvning.info.medGps) flyvning.billeder.forEach((b) => {
+          const p = fraMeter(b.pos, flyvning.info.o);
+          b.meta = { ...b.meta, lat: p.lat, lon: p.lon, retning: b.th, retningKilde: flyvning.info.retningKilde || b.meta.retningKilde };
+        });
+      } catch (e) { console.warn('Placering fejlede', e); }
+    }
     $('#fly-start').disabled = false; $('#fly-stop').hidden = true; prog.hidden = true;
     txt.textContent = stop ? 'Stoppet. Du kan rette de billeder, der nåede at blive analyseret.' : 'Færdig! Gå billederne igennem nedenfor.';
+    if (flyvning.info && !flyvning.info.matchet && flyvning.info.par) txt.textContent += ' Billederne kunne ikke matches – positionerne er kun fra GPS.';
     tegnFlyResultat(view);
     if (flyvning.billeder.length) visFlyBillede(view, 0);
   };
@@ -280,6 +348,14 @@ function visFlyBillede(view, i) {
 
 // Fisk set på flere billeder tælles kun én gang (når der er GPS): inden for 1,5 m
 function samletTal() {
+  if (flyvning.info) {
+    const r = bevægelse(flyvning.billeder, flyvning.info);
+    flyvning.res = r;
+    const o = flyvning.info.o;
+    const alle = r.fisk.map((f) => ({ ...f, ...(o ? { lat: o.lat + f.W.n / 111320, lon: o.lon + f.W.e / (111320 * Math.cos((o.lat * Math.PI) / 180)) } : {}) }));
+    const n = flyvning.billeder.reduce((s2, b) => s2 + b.markers.reduce((a, m) => a + m.n, 0), 0);
+    return { sikre: tæl('sikker', alle), maaske: tæl('maaske', alle), dubletter: n - r.unikke, alle, r };
+  }
   const alle = [];
   let medGps = true;
   for (const b of flyvning.billeder) {
@@ -308,30 +384,89 @@ function tegnFlyResultat(view) {
   el.innerHTML = `
     <h2>🎬 Overflyvning: <b>${st.sikre}</b> sikre · <span class="blaa"><b>${st.maaske}</b> måske</span></h2>
     <p class="muted small">${flyvning.billeder.length} billeder. ${st.dubletter != null ? `${st.dubletter} fund var med på flere billeder og er kun talt én gang.` : 'Uden GPS (.SRT-fil) kan fisk, der er med på flere billeder, ikke fjernes som dubletter – tallet kan være for højt.'}${cm.length ? ` Størrelse: gns. ${Math.round(cm.reduce((a, b) => a + b, 0) / cm.length)} cm.` : ''}</p>
+    ${st.r ? `<div class="bev-boks">
+      <p>${st.r.bevæger ? `<b class="groen">🐟 ${st.r.bevæger} bevæger sig</b> mellem billederne – det er næsten sikkert fisk.` : 'Ingen tydelige fund flyttede sig mellem billederne.'}${st.r.hovedretning ? ` Flest svømmer mod <b>${st.r.hovedretning.navn}</b> (${st.r.hovedretning.antal} af ${st.r.bevæger}).` : ''}</p>
+      <p class="muted small">${st.r.stille} fund ligger helt stille på to billeder – det kan være sten, grøde eller fisk, der hviler. Fund på kun ét billede kan ikke tjekkes.${flyvning.info.medGps ? '' : ' Uden GPS kendes retningen kun i forhold til billedet.'}</p>
+      ${flyvning.info.medGps && st.r.bevæger ? `<div class="rose">${['N', 'NØ', 'Ø', 'SØ', 'S', 'SV', 'V', 'NV'].map((n, i) => `<span style="--a:${i * 45}deg;--l:${Math.max(0.15, st.r.retninger[i] / Math.max(...st.r.retninger))}"><i></i><b>${n}</b>${st.r.retninger[i] || ''}</span>`).join('')}</div>` : ''}
+      ${st.r.bevæger ? '<button type="button" class="ghost sm" id="bev-sikre">✓ Gør alle, der bevæger sig, til sikre</button>' : ''}
+    </div>
+    <div id="mosaik-vis"><button type="button" class="ghost sm" id="mos-knap">🧩 Vis søen som ét billede</button></div>` : ''}
     <div class="fly-grid">${flyvning.billeder.map((b, i) => `
       <button type="button" class="fly-b ${state?.flyIdx === i ? 'aktiv' : ''}" data-fb="${i}">
         <img src="${b.url}" alt="">
-        <span>${Math.floor(b.t / 60)}:${String(Math.floor(b.t % 60)).padStart(2, '0')} · ${tæl('sikker', b.markers)}✓ ${tæl('maaske', b.markers)}?</span>
+        <span>${Math.floor(b.t / 60)}:${String(Math.floor(b.t % 60)).padStart(2, '0')} · ${tæl('sikker', b.markers)}✓ ${tæl('maaske', b.markers)}?${b.markers.some((m) => m.spor?.status === 'bevæger') ? ` <i class="groen">↗${b.markers.filter((m) => m.spor?.status === 'bevæger').length}</i>` : ''}</span>
       </button>`).join('')}</div>`;
   el.querySelectorAll('[data-fb]').forEach((k) => k.onclick = () => visFlyBillede(view, +k.dataset.fb));
+  el.querySelector('#bev-sikre')?.addEventListener('click', () => {
+    flyvning.billeder.forEach((b) => b.markers.forEach((m) => { if (m.spor?.status === 'bevæger') m.status = 'sikker'; }));
+    if (state?.flyIdx != null) { state.markers = flyvning.billeder[state.flyIdx].markers.map((m) => ({ ...m })); draw(view, false); }
+    tegnFlyResultat(view);
+  });
+  el.querySelector('#mos-knap')?.addEventListener('click', () => visMosaik(el));
+  if (flyvning.mosaik) visMosaik(el, true);
+}
+
+// Ét samlet billede af overflyvningen
+async function visMosaik(el, genbrug = false) {
+  const boks = el.querySelector('#mosaik-vis');
+  if (!boks || !flyvning?.info) return;
+  if (!genbrug || !flyvning.mosaik) {
+    boks.innerHTML = '<p class="muted small">Lægger billederne sammen …</p>';
+    flyvning.mosaik = await tegnMosaik(flyvning.billeder, flyvning.info, flyvning.res?.fisk || []);
+  }
+  const m = flyvning.mosaik;
+  boks.innerHTML = `<h3>🧩 Søen som ét billede</h3>
+    <p class="muted small">${flyvning.info.medGps ? 'Nord er op. Gemmes på søkortet sammen med overflyvningen.' : 'Uden GPS er billedet kun lagt sammen ud fra billederne selv (ikke på kortet).'} ${flyvning.info.matchet}/${flyvning.info.par} billeder blev matchet. Kan have små skævheder, hvor billederne mødes.</p>
+    <div class="mosaik-wrap"></div>
+    <div class="row-btns"><button type="button" class="ghost sm" id="mos-dl">Hent billede</button><button type="button" class="ghost sm" id="mos-ny">🔄 Opdater</button></div>`;
+  const img = new Image(); img.src = m.canvas.toDataURL('image/jpeg', 0.85); img.alt = 'Søkort-mosaik';
+  img.onclick = () => window.open(img.src, '_blank');
+  boks.querySelector('.mosaik-wrap').append(img);
+  boks.querySelector('#mos-dl').onclick = () => { const a = document.createElement('a'); a.href = img.src; a.download = `soekort-${today()}.jpg`; a.click(); };
+  boks.querySelector('#mos-ny').onclick = () => { flyvning.mosaik = null; visMosaik(el); };
 }
 
 async function gemFlyvning(view, f) {
   const cv = document.createElement('canvas');
+  const cx = cv.getContext('2d', { willReadFrequently: true });
+  const flyId = uid(), kl = gyldigTid(f.kl.value) ? f.kl.value : null, now = new Date().toISOString();
+  const place = f.place.value.trim(), date = f.date.value || today();
+  const gs = grodeIndstillinger(view);
+  const st = samletTal(); // også bevægelse
   let n = 0;
   for (const b of flyvning.billeder) {
     const geo = b.mPrPx && b.meta?.lat != null ? { lat: b.meta.lat, lon: b.meta.lon, alt: b.alt, mPrPx: b.mPrPx, retning: b.meta.retning ?? null } : null;
+    // Grøde og grødefrie spots på hvert billede
+    cv.width = b.w; cv.height = b.h;
+    cx.drawImage(b.bitmap || await createImageBitmap(b.blob), 0, 0, b.w, b.h);
+    const gr = klassificer(cx.getImageData(0, 0, b.w, b.h).data, b.w, b.h, gs);
+    const gSpots = findSpots(gr, b.mPrPx, gs.minM2).map((sp) => ({ ...sp, ...(geo ? pixelTilGps(sp.x, sp.y, b.w, b.h, geo) : {}) }));
     await db.put('drone', {
-      id: uid(), date: f.date.value || today(), place: f.place.value.trim(), note: f.note.value.trim(),
+      id: uid(), flyId, date, kl, place, note: f.note.value.trim(),
       count: b.markers.reduce((s2, m) => s2 + m.n, 0), sikre: tæl('sikker', b.markers), maaske: tæl('maaske', b.markers),
-      markers: b.markers.map((m) => ({ x: Math.round(m.x), y: Math.round(m.y), n: m.n, manual: !!m.manual, status: m.status || 'sikker', cm: m.cm ?? null, ...(geo ? pixelTilGps(m.x, m.y, b.w, b.h, geo) : {}) })),
+      markers: b.markers.map((m) => ({ x: Math.round(m.x), y: Math.round(m.y), n: m.n, manual: !!m.manual, status: m.status || 'sikker', cm: m.cm ?? null,
+        ...(m.spor?.status === 'bevæger' ? { bevæger: true, kurs: m.spor.kurs != null ? Math.round(m.spor.kurs) : null } : {}),
+        ...(geo ? pixelTilGps(m.x, m.y, b.w, b.h, geo) : {}) })),
       geo: geo ? { ...geo, hjoerner: [[0, 0], [b.w, 0], [b.w, b.h], [0, b.h]].map(([x, y]) => pixelTilGps(x, y, b.w, b.h, geo)) } : null,
-      kilde: { type: 'video', sek: b.t, flyvning: true }, width: b.w, height: b.h, image: b.blob, createdAt: new Date().toISOString(),
+      grode: { andele: andele(gr), spots: gSpots },
+      kilde: { type: 'video', sek: b.t, flyvning: true }, width: b.w, height: b.h, image: b.blob, createdAt: now,
     });
     n++;
   }
-  toast(`${n} billeder gemt${flyvning.billeder.some((b) => b.meta?.lat != null) ? ' – og lagt på søkortet' : ''}`);
-  flyvning.billeder.forEach((b) => URL.revokeObjectURL(b.url));
+  // Søkort-mosaik + de samlede fisk (talt én gang, med svømmeretning)
+  if (flyvning.info) {
+    const mos = await tegnMosaik(flyvning.billeder, flyvning.info, flyvning.res?.fisk || []);
+    const blob = await new Promise((ok) => mos.canvas.toBlob(ok, 'image/jpeg', 0.82));
+    await db.put('drone', {
+      id: uid(), type: 'mosaik', flyId, date, kl, place, note: f.note.value.trim(),
+      count: st.sikre + st.maaske, sikre: st.sikre, maaske: st.maaske, bevæger: flyvning.res?.bevæger || 0,
+      hovedretning: flyvning.res?.hovedretning || null, billeder: flyvning.billeder.length,
+      bounds: mos.bounds, fisk: st.alle.filter((x) => x.lat != null).map((x) => ({ lat: +x.lat.toFixed(7), lon: +x.lon.toFixed(7), n: x.n, cm: x.cm, status: x.status, bevæger: x.bevæger, kurs: x.kurs != null ? Math.round(x.kurs) : null })),
+      image: blob, width: mos.W, height: mos.H, createdAt: now,
+    });
+  }
+  toast(`${n} billeder gemt${flyvning.info ? ' + søkort-mosaik' : ''}${flyvning.billeder.some((b) => b.meta?.lat != null) ? ' – og lagt på søkortet' : ''}`);
+  flyvning.billeder.forEach((b) => { URL.revokeObjectURL(b.url); b.bitmap?.close?.(); });
   flyvning = null; state = null;
   mount(view.closest('main') || view);
 }
@@ -348,7 +483,8 @@ function analyseFra(view, source, w0, h0, forvalg = null) {
   bctx.drawImage(source, 0, 0, w, h);
   const pixels = bctx.getImageData(0, 0, w, h);
 
-  state = { base, pixels, w, h, w0, markers: [], mask: null, settings: null, geo: null, flyIdx: forvalg?.idx ?? null };
+  state = { base, pixels, w, h, w0, markers: [], mask: null, settings: null, geo: null, flyIdx: forvalg?.idx ?? null,
+    tryk: view.querySelector('input[name=tryk]:checked')?.value || 'karpe', fp: null, grode: null, grodeSpots: [], spotsHer: [], visGrode: view.querySelector('#vis-grode').checked };
   $('#ana').hidden = false;
   const meta = kilde?.meta || null;
   $('#alt').value = meta?.alt != null ? fmt(meta.alt, 1) : $('#alt').value;
@@ -370,9 +506,58 @@ function analyseFra(view, source, w0, h0, forvalg = null) {
     $('#geo').innerHTML = dele.map((d) => `<div>${d}</div>`).join('');
   };
   $('#model').onchange = () => { try { localStorage.setItem('drone-model', $('#model').value); } catch {} opdaterGeo(true); run(); };
-  $('#alt').onchange = () => { opdaterGeo(true); run(); };
-  $('#ret').onchange = () => { opdaterGeo(false); };
+  $('#alt').onchange = () => { opdaterGeo(true); run(); hentSpotsHer(); if (state.fp) state.fp.rPx = rPx(); };
+  $('#ret').onchange = () => { opdaterGeo(false); hentSpotsHer(); };
   opdaterGeo(true);
+
+  // Dato, kl. og sted udfyldes, hvis billedet/videoen fortæller det
+  const f0 = $('#save-form');
+  if (meta?.dato) f0.date.value = meta.dato;
+  if (meta?.kl) f0.kl.value = meta.kl;
+  // Dine gemte spots og pladser vises på billedet (kræver GPS)
+  const hentSpotsHer = async () => {
+    const pl = f0.place.value.trim();
+    state.spotsHer = pl && state.geo ? (await hentSpots(pl)).map((sp) => ({ ...sp, ...gpsTilPixel(sp, w, h, state.geo) }))
+      .filter((p) => p.x > -10 && p.y > -10 && p.x < w + 10 && p.y < h + 10) : [];
+    draw(view, false);
+  };
+  f0.place.onchange = hentSpotsHer;
+  if (!f0.place.value && meta?.lat != null) forslåSted(meta).then((pl) => { if (pl && !f0.place.value) { f0.place.value = pl; hentSpotsHer(); } });
+  else hentSpotsHer();
+
+  // Tryk-tilstand: karpe / foderplads / spot
+  const hjælp = () => {
+    $('#tryk-hjaelp').innerHTML = state.tryk === 'foder' ? 'Tryk på din <b>foderplads</b> (eller på et af dine gemte spots 📍). Appen tjekker karper, uklart vand og bobler i cirklen.'
+      : state.tryk === 'spot' ? (state.geo ? 'Tryk, hvor du vil gemme et <b>spot</b>. Det kommer på kortet under 📏 Spots, hvor du får afstand og wraps fra din plads.' : '⚠️ Billedet har ingen GPS/højde. Spots kræver en DJI-video med .SRT-fil eller et DJI-billede.')
+        : 'Tryk på en markering: <b>måske → sikker → fjernet</b>. Tryk et tomt sted for at tilføje en sikker karpe.';
+    $('#fp-r-row').hidden = !(state.tryk === 'foder' || state.fp);
+  };
+  view.querySelectorAll('input[name=tryk]').forEach((r) => r.onchange = () => { state.tryk = r.value; hjælp(); });
+  hjælp();
+  // Foderpladsens radius i meter (eller pixels uden højde)
+  const fpR = $('#fp-r');
+  if (state.mPrPx) { fpR.min = 1; fpR.max = 15; fpR.step = 0.5; if (+fpR.value > 15) fpR.value = 3; } else { fpR.min = 10; fpR.max = 300; fpR.step = 5; if (+fpR.value < 10) fpR.value = 60; }
+  const rPx = () => (state.mPrPx ? +fpR.value / state.mPrPx : +fpR.value);
+  $('#fp-r-v').textContent = state.mPrPx ? `${fmt(+fpR.value, 1)} m` : `${fpR.value} px`;
+  fpR.oninput = () => { $('#fp-r-v').textContent = state.mPrPx ? `${fmt(+fpR.value, 1)} m` : `${fpR.value} px`; if (state.fp) { state.fp.rPx = rPx(); visFoder(view); draw(view, false); } };
+  $('#fp-res').hidden = true;
+
+  // Grøde
+  const grodeKør = () => {
+    const gs = grodeIndstillinger(view);
+    state.grode = klassificer(pixels.data, w, h, gs);
+    state.grodeSpots = findSpots(state.grode, state.mPrPx, gs.minM2).map((sp) => ({ ...sp, ...(state.geo ? pixelTilGps(sp.x, sp.y, w, h, state.geo) : {}) }));
+    visGrodeRes(view);
+    if (state.fp) visFoder(view);
+    draw(view, false);
+  };
+  state.grodeKør = grodeKør;
+  let gTimer;
+  ['#g-grode', '#g-bund', '#g-bred', '#g-min'].forEach((id) => { $(id).oninput = () => { grodeLabels(view); clearTimeout(gTimer); gTimer = setTimeout(grodeKør, 150); }; });
+  grodeLabels(view);
+  $('#vis-grode').onchange = (e) => { state.visGrode = e.target.checked; if (!state.grode) grodeKør(); else draw(view, false); };
+  $('#grode-boks').ontoggle = (e) => { if (e.target.open && !state.grode) grodeKør(); };
+  if (state.visGrode || $('#grode-boks').open) grodeKør(); else $('#grode-res').innerHTML = '';
   const cv = $('#cv');
   cv.width = w; cv.height = h;
 
@@ -399,16 +584,34 @@ function analyseFra(view, source, w0, h0, forvalg = null) {
 
   $('#reset').onclick = run;
 
-  cv.onclick = (e) => {
+  cv.onclick = async (e) => {
     const r = cv.getBoundingClientRect();
-    const x = ((e.clientX - r.left) / r.width) * w;
-    const y = ((e.clientY - r.top) / r.height) * h;
+    let x = ((e.clientX - r.left) / r.width) * w;
+    let y = ((e.clientY - r.top) / r.height) * h;
+    if (state.tryk === 'foder') {
+      const tæt = state.spotsHer.find((sp) => Math.hypot(sp.x - x, sp.y - y) < 25 * Math.max(1, w / r.width));
+      if (tæt) { x = tæt.x; y = tæt.y; }
+      state.fp = { x, y, rPx: rPx(), spot: tæt?.navn || null };
+      if (!state.grode) grodeKør();
+      visFoder(view); hjælp(); draw(view, false);
+      return;
+    }
+    if (state.tryk === 'spot') {
+      if (!state.geo) { toast('Billedet har ingen GPS'); return; }
+      const pl = f0.place.value.trim();
+      if (!pl) { toast('Skriv søens navn under Sted først'); f0.place.focus(); return; }
+      const ny = await gemSpot({ type: 'spot', place: pl, ...pixelTilGps(x, y, w, h, state.geo), kilde: 'drone' });
+      toast(`📍 ${ny.navn} gemt – se 📏 Spots`);
+      hentSpotsHer();
+      return;
+    }
     const rad = Math.max(10, state.settings.len * 0.6) * Math.max(1, w / r.width);
     const i = state.markers.findIndex((m) => Math.hypot(m.x - x, m.y - y) < rad);
     // måske → sikker → fjernet; tomt sted → ny sikker karpe
     if (i >= 0) { const m = state.markers[i]; if (m.status === 'maaske') m.status = 'sikker'; else state.markers.splice(i, 1); }
     else state.markers.push({ x, y, n: 1, manual: true, status: 'sikker', cm: state.mPrPx ? Math.round(state.settings.len * state.mPrPx * 100) : null });
     gemFlyBillede();
+    if (state.fp) visFoder(view);
     draw(view, false);
   };
 
@@ -417,9 +620,14 @@ function analyseFra(view, source, w0, h0, forvalg = null) {
     const f = e.target;
     if (state.flyIdx != null) { await gemFlyvning(view, f); return; }
     const blob = await billedeBlob();
+    if (!state.grode) state.grodeKør();
+    const foder = state.fp ? tjekFoderplads({ data: pixels.data, w, h }, state.grode, state.markers, state.fp, state.mPrPx) : null;
     await db.put('drone', {
       id: uid(),
       date: f.date.value || today(),
+      kl: gyldigTid(f.kl.value) ? f.kl.value : null,
+      grode: { andele: andele(state.grode), spots: state.grodeSpots },
+      foder: foder ? { ...foder, x: Math.round(state.fp.x), y: Math.round(state.fp.y), rPx: Math.round(state.fp.rPx), spot: state.fp.spot, ...(state.geo ? pixelTilGps(state.fp.x, state.fp.y, w, h, state.geo) : {}) } : null,
       place: f.place.value.trim(),
       note: f.note.value.trim(),
       count: antal(),
@@ -470,6 +678,64 @@ function analyseFra(view, source, w0, h0, forvalg = null) {
   if (!forvalg) $('#ana').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
+function grodeIndstillinger(view) {
+  const v = (id) => +view.querySelector(id).value;
+  return { grode: v('#g-grode'), bund: v('#g-bund'), bred: v('#g-bred'), minM2: v('#g-min') };
+}
+function grodeLabels(view) {
+  const g = grodeIndstillinger(view);
+  view.querySelector('#g-grode-v').textContent = g.grode;
+  view.querySelector('#g-bund-v').textContent = g.bund;
+  view.querySelector('#g-bred-v').textContent = g.bred;
+  view.querySelector('#g-min-v').textContent = state?.mPrPx ? `${g.minM2} m²` : `${g.minM2} (uden højde: relativ)`;
+}
+function visGrodeRes(view) {
+  const el = view.querySelector('#grode-res');
+  if (!state?.grode) { el.innerHTML = ''; return; }
+  const a = andele(state.grode), sp = state.grodeSpots;
+  el.innerHTML = `
+    <div class="sizes">
+      <span class="chip"><i class="sw" style="background:#46d25a"></i>Grøde <b>${Math.round(a.grode * 100)} %</b></span>
+      <span class="chip"><i class="sw" style="background:#ffd66e"></i>Lys bund/vand <b>${Math.round(a.bund * 100)} %</b></span>
+      <span class="chip"><i class="sw" style="background:#286ec8"></i>Åbent vand <b>${Math.round(a.vand * 100)} %</b></span>
+      <span class="chip"><i class="sw" style="background:#96693c"></i>Bred <b>${Math.round(a.bred * 100)} %</b></span>
+    </div>
+    ${sp.length ? `<p class="small"><b>${sp.length} grødefri${sp.length > 1 ? 'e' : 't'} spot${sp.length > 1 ? 's' : ''}</b> (vises med nummer, når "Vis grøde" er slået til):</p>
+    <ul class="g-spots">${sp.map((x, i) => `<li><b>${x.nr}</b> ${x.m2 != null ? `${fmt(x.m2, x.m2 < 10 ? 1 : 0)} m²` : ''}${x.bund ? ` · ${x.bund} % lys bund` : ''}${x.rand ? ' · <span class="muted">ved kanten</span>' : ''}${x.lat != null ? ` <button type="button" class="ghost sm" data-gsp="${i}">📍 Gem som spot</button>` : ''}</li>`).join('')}</ul>`
+      : '<p class="muted small">Ingen grødefrie spots fundet. Prøv at justere "Grøde" eller "Mindste spot".</p>'}`;
+  el.querySelectorAll('[data-gsp]').forEach((b) => b.onclick = async () => {
+    const pl = view.querySelector('#save-form').place.value.trim();
+    if (!pl) { toast('Skriv søens navn under Sted først'); return; }
+    const x = sp[+b.dataset.gsp];
+    const ny = await gemSpot({ type: 'spot', place: pl, lat: x.lat, lon: x.lon, kilde: 'drone', note: x.m2 ? `grødefrit ${fmt(x.m2, 0)} m²` : 'grødefrit' });
+    b.disabled = true; b.textContent = `✓ ${ny.navn}`;
+  });
+}
+function visFoder(view) {
+  const el = view.querySelector('#fp-res');
+  if (!state?.fp || !state.grode) { el.hidden = true; return; }
+  const r = tjekFoderplads({ data: state.pixels.data, w: state.w, h: state.h }, state.grode, state.markers, state.fp, state.mPrPx);
+  const karper = r.sikre + r.maaske, mudder = r.lyst - r.lystOmkring >= 15;
+  el.hidden = false;
+  el.innerHTML = `
+    <h3>🎯 Foderplads${state.fp.spot ? `: ${esc(state.fp.spot)}` : ''}${r.arealM2 ? ` <span class="muted small">(${fmt(r.arealM2, 0)} m²)</span>` : ''}</h3>
+    <p class="fp-dom">${r.sikre || mudder ? '👍 Der er tegn på fisk på pladsen.' : r.maaske ? '🤔 Måske fisk på pladsen – tjek de blå markeringer.' : 'Ingen tydelige tegn på fisk på pladsen lige nu.'}</p>
+    <ul class="fp-liste">
+      <li>🐟 <b>${r.sikre}</b> sikre + <b>${r.maaske}</b> måske karper${r.gange != null && karper ? ` – ${r.gange >= 1.5 ? `<b>${fmt(r.gange, 1)}× så tæt</b> som` : 'ca. som'} resten af billedet` : ''}</li>
+      <li>🟡 Lyst/uklart vand: <b>${r.lyst} %</b> (omkring pladsen: ${r.lystOmkring} %)${mudder ? ' → <b>mulig mudder-sky</b> (karper der roder i bunden) – eller lys bund.' : ''}</li>
+      <li>✨ <b>${r.prikker}</b> små lyse prikker (kan være bobler – eller solglimt og småting)</li>
+      <li>🌿 Grøde i cirklen: ${r.grode} %</li>
+    </ul>
+    <p class="muted small">Sammenlign med en flyvning over samme plads før du fodrede. Lys bund og mudder kan ligne hinanden.</p>`;
+}
+// Nærmeste sø, du har fisket eller gemt spots ved (inden for 2 km)
+async function forslåSted(p) {
+  const kand = [...(await db.getAll('trips')).filter((t) => t.lat != null), ...(await db.getAll('spots'))];
+  let bedst = null, min = 2000;
+  for (const k of kand) { const d = afstand(p, k); if (d < min && k.place) { min = d; bedst = k.place; } }
+  return bedst;
+}
+
 // Gem rettelserne på det aktuelle billede i overflyvningen
 function gemFlyBillede() {
   if (state?.flyIdx == null || !flyvning) return;
@@ -483,7 +749,19 @@ function findMedModel(data, w, h, len, sens, mPrPx) {
   const t = tærskel(sens);
   return k.map((c) => ({ ...c, p: sandsynlighed(c.e) }))
     .filter((c) => c.p >= t)
-    .map(({ e, ...c }) => ({ ...c, n: 1, status: 'maaske', cm: mPrPx ? Math.round(c.lengthPx * mPrPx * 100) : null }));
+    .map(({ e, ...c }) => ({ ...c, n: 1, status: 'maaske', cm: mPrPx ? Math.round(c.lengthPx * mPrPx * 100) : null, farve: kropFarve(data, w, h, c) }));
+}
+// Kroppens farve minus vandet ved siden af (bruges til at genkende samme fisk på næste billede)
+function kropFarve(data, w, h, c) {
+  const L = c.lengthPx || 20, dx = Math.cos(c.vinkel || 0), dy = Math.sin(c.vinkel || 0);
+  const k = [0, 0, 0], b = [0, 0, 0]; let nk = 0, nb = 0;
+  const læg = (arr, x, y) => { x = Math.round(x); y = Math.round(y); if (x < 0 || y < 0 || x >= w || y >= h) return 0; const i = (y * w + x) * 4; arr[0] += data[i]; arr[1] += data[i + 1]; arr[2] += data[i + 2]; return 1; };
+  for (let t = -L * 0.3; t <= L * 0.3; t += 2) {
+    nk += læg(k, c.x + t * dx, c.y + t * dy);
+    for (const sd of [L * 0.28, -L * 0.28]) nb += læg(b, c.x + t * dx - sd * dy, c.y + t * dy + sd * dx);
+  }
+  if (!nk || !nb) return null;
+  return k.map((v, i) => Math.round(v / nk - b[i] / nb));
 }
 
 const antal = () => state.markers.reduce((s, m) => s + m.n, 0);
@@ -500,6 +778,21 @@ function draw(view, calib) {
   const { w, h } = state;
   ctx.drawImage(state.base, 0, 0);
   const len = +view.querySelector('#len').value;
+  if (state.visGrode && state.grode) { tegnOverlay(ctx, state.grode); tegnSpots(ctx, state.grodeSpots, w); }
+  // Gemte pladser og spots
+  ctx.save();
+  ctx.font = `bold ${Math.max(12, Math.round(w / 80))}px system-ui, sans-serif`; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  for (const sp of state.spotsHer || []) {
+    ctx.fillStyle = sp.type === 'plads' ? '#e8cf86' : '#ff5a5a'; ctx.strokeStyle = '#000'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(sp.x, sp.y, Math.max(6, w / 160), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(0,0,0,.75)'; ctx.strokeText(`${sp.type === 'plads' ? '🏕️' : '📍'} ${sp.navn}`, sp.x + 10, sp.y);
+    ctx.fillStyle = '#fff'; ctx.fillText(`${sp.type === 'plads' ? '🏕️' : '📍'} ${sp.navn}`, sp.x + 10, sp.y);
+  }
+  if (state.fp) {
+    ctx.fillStyle = 'rgba(242,193,78,.12)'; ctx.strokeStyle = '#f2c14e'; ctx.lineWidth = Math.max(2, w / 400); ctx.setLineDash([10, 6]);
+    ctx.beginPath(); ctx.arc(state.fp.x, state.fp.y, state.fp.rPx, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); ctx.setLineDash([]);
+  }
+  ctx.restore();
   const r = Math.max(7, len * 0.22); // lille ring midt på fisken, så tætte stimer kan ses
   const lw = Math.max(2, w / 500);
   ctx.lineWidth = lw;
@@ -509,8 +802,14 @@ function draw(view, calib) {
   state.markers.forEach((m, i) => {
     const kl = m.cm != null ? størrelsesKlasse(m.cm) : null;
     const maaske = m.status === 'maaske';
-    ctx.strokeStyle = maaske ? '#4fc3f7' : kl ? kl[3] : '#f2c14e';
-    ctx.setLineDash(maaske ? [6, 5] : []);
+    const bev = m.spor?.status === 'bevæger';
+    ctx.strokeStyle = bev ? '#7CFC9A' : maaske ? '#4fc3f7' : kl ? kl[3] : '#f2c14e';
+    ctx.setLineDash(maaske && !bev ? [6, 5] : []);
+    if (bev && m.spor.pil) {
+      const l = Math.hypot(m.spor.pil.dx, m.spor.pil.dy) || 1, L2 = Math.max(len * 0.9, Math.min(len * 2, l));
+      pilXY(ctx, m.x, m.y, (m.spor.pil.dx / l) * L2, (m.spor.pil.dy / l) * L2, '#7CFC9A');
+      ctx.lineWidth = lw; ctx.strokeStyle = '#7CFC9A';
+    }
     ctx.beginPath();
     ctx.arc(m.x, m.y, r * Math.sqrt(m.n), 0, Math.PI * 2);
     ctx.stroke();

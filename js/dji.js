@@ -27,7 +27,9 @@ export function parseSRT(text) {
     const yaw = tal(/gb_yaw\s*:\s*(-?[\d.]+)/i, b) ?? tal(/\byaw\s*:\s*(-?[\d.]+)/i, b);
     const pitch = tal(/gb_pitch\s*:\s*(-?[\d.]+)/i, b);
     const zoom = tal(/dzoom_ratio\s*:\s*([\d.]+)/i, b) ?? tal(/dzoom\s*:\s*([\d.]+)/i, b);
-    ud.push({ t0: tid(t[1]), t1: tid(t[2]), lat, lon, alt, yaw, pitch, zoom });
+    const dt = b.match(/(\d{4})[-.](\d{2})[-.](\d{2})\s+(\d{1,2}):(\d{2})/); // DJI skriver dato og klokkeslæt
+    ud.push({ t0: tid(t[1]), t1: tid(t[2]), lat, lon, alt, yaw, pitch, zoom,
+      ...(dt ? { dato: `${dt[1]}-${dt[2]}-${dt[3]}`, kl: `${dt[4].padStart(2, '0')}:${dt[5]}` } : {}) });
   }
   return ud.filter((e) => e.lat != null && e.lon != null && !(e.lat === 0 && e.lon === 0));
 }
@@ -81,3 +83,14 @@ export function pixelTilGps(px, py, w, h, geo) {
   const nord = -dx * Math.sin(th) + -dy * Math.cos(th);
   return { lat: geo.lat + nord / 111320, lon: geo.lon + øst / (111320 * Math.cos(rad(geo.lat))) };
 }
+
+// lat/lon -> pixel i billedet (omvendt af pixelTilGps)
+export function gpsTilPixel(p, w, h, geo) {
+  const nord = (p.lat - geo.lat) * 111320, øst = (p.lon - geo.lon) * 111320 * Math.cos(rad(geo.lat));
+  const th = rad(geo.retning || 0), c = Math.cos(th), s = Math.sin(th);
+  const u = øst * c - nord * s, v = øst * s + nord * c;
+  return { x: w / 2 + u / geo.mPrPx, y: h / 2 - v / geo.mPrPx };
+}
+// Lokale meter (øst, nord) omkring et nulpunkt – og tilbage
+export const tilMeter = (p, o) => ({ e: (p.lon - o.lon) * 111320 * Math.cos(rad(o.lat)), n: (p.lat - o.lat) * 111320 });
+export const fraMeter = (m, o) => ({ lat: o.lat + m.n / 111320, lon: o.lon + m.e / (111320 * Math.cos(rad(o.lat))) });
