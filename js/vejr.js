@@ -112,6 +112,22 @@ export async function hentManglende() {
         } catch { forsøgt.set(nøgle, Date.now()); }
       }
     }
+    // Vejr til drone-overflyvninger (bruges i "Hvor står de?"): ét opslag pr. overflyvning
+    const grupper = new Map();
+    for (const d of await db.getAll('drone')) { const k = d.flyId || d.id; (grupper.get(k) || grupper.set(k, []).get(k)).push(d); }
+    for (const [k, ds] of grupper) {
+      const g = ds.find((d) => d.geo?.lat != null);
+      const kl = ds.find((d) => d.kl)?.kl;
+      if (!g || !kl || ds.every((d) => d.weather)) continue;
+      const nøgle = 'd' + k;
+      if (Date.now() - (forsøgt.get(nøgle) || 0) < 10 * 60 * 1000) continue;
+      try {
+        const w = await hentVejr({ date: g.date, start: kl, lat: g.geo.lat, lon: g.geo.lon });
+        if (!w) { forsøgt.set(nøgle, Date.now()); continue; }
+        for (const d of ds) await db.put('drone', { ...(await db.get('drone', d.id)), weather: w });
+        n++;
+      } catch { forsøgt.set(nøgle, Date.now()); }
+    }
   } finally { kører = false; }
   return n;
 }
