@@ -11,6 +11,7 @@ import { klassificer, andele, findSpots, tegnOverlay, tegnSpots, tjekFoderplads,
 import { placer, bevægelse, vælgTider, tegnMosaik, pilXY, kropFarve, halvBillede } from './mosaik.js';
 import { lasExif } from './exif.js';
 import { hentManglende } from './vejr.js';
+import { kanAfspille, udtræk, kerneHentet, KERNE_MB } from './hevc.js';
 import { kandidater } from './karpefinder.js';
 import { sandsynlighed, tærskel } from './karpemodel.js';
 
@@ -78,13 +79,33 @@ export async function mount(view) {
       <p class="error" id="fil-err" hidden></p>
 
       <div id="video-wrap" hidden>
-        <video id="video" playsinline muted preload="auto"></video>
-        <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Spol i videoen">
-        <div class="row-btns">
-          <span class="muted small" id="tid">0:00</span>
-          <button type="button" class="ghost sm" id="back">◀ 1 sek</button>
-          <button type="button" class="ghost sm" id="fwd">1 sek ▶</button>
-          <button type="button" id="grab">Brug dette billede</button>
+        <div id="vid-del">
+          <video id="video" playsinline muted preload="auto"></video>
+          <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Spol i videoen">
+          <div class="row-btns">
+            <span class="muted small" id="tid">0:00</span>
+            <button type="button" class="ghost sm" id="back">◀ 1 sek</button>
+            <button type="button" class="ghost sm" id="fwd">1 sek ▶</button>
+            <button type="button" id="grab">Brug dette billede</button>
+          </div>
+        </div>
+        <div id="hevc-del" class="hevc-del" hidden>
+          <p id="hevc-txt"></p>
+          <div class="row-btns" id="hevc-knapper">
+            <button type="button" id="hevc-start">🎞️ Træk billeder ud</button>
+            <label class="small">Billeder: <select id="hevc-tilstand"><option value="auto" selected>Automatisk (hurtigt, ellers 1 pr. sek)</option><option value="sek">1 pr. sekund (langsomt)</option><option value="nøgle">Kun nøglebilleder (hurtigst)</option></select></label>
+          </div>
+          <div id="hevc-status" hidden><progress id="hevc-prog" max="100"></progress><p class="small" id="hevc-status-txt"></p><button type="button" class="ghost sm" id="hevc-stop">Stop</button></div>
+        </div>
+        <div id="ramme-del" hidden>
+          <img id="ramme-img" alt="Billede fra videoen">
+          <input type="range" id="ramme-seek" min="0" max="0" value="0" aria-label="Vælg billede fra videoen">
+          <div class="row-btns">
+            <span class="muted small" id="ramme-tid">0:00</span>
+            <button type="button" class="ghost sm" id="ramme-forr">◀ Forrige</button>
+            <button type="button" class="ghost sm" id="ramme-naeste">Næste ▶</button>
+            <button type="button" id="ramme-brug">Brug dette billede</button>
+          </div>
         </div>
         <div class="fly">
           <h3>🎬 Gennemgå hele overflyvningen</h3>
@@ -231,6 +252,25 @@ function bindList(view, gemte, root) {
 const erSrt = (f) => /\.srt$/i.test(f.name);
 const erVideo = (f) => !erSrt(f) && (f.type.startsWith('video/') || /\.(mp4|mov|m4v|webm|mkv)$/i.test(f.name));
 const grund = (n) => n.replace(/\.[^.]+$/, '').toLowerCase();
+const nærmeste = (rammer, t) => rammer.reduce((a, b) => (Math.abs(b.t - t) < Math.abs(a.t - t) ? b : a));
+// Træk billeder ud af en video, browseren ikke kan afspille. 'auto': nøglebilleder (hurtigt); ligger de for langt fra hinanden, 1 pr. sek.
+async function udtrækKlip(k, tilstand, status, signal) {
+  const dur = k.dur || (k.srt?.length ? k.srt[k.srt.length - 1].t1 : null);
+  let r;
+  if (tilstand === 'auto') {
+    r = await udtræk(k.fil, { tilstand: 'nøgle', varighed: dur, status, signal });
+    const gab = r.rammer.length > 1 ? (r.rammer[r.rammer.length - 1].t - r.rammer[0].t) / (r.rammer.length - 1) : 99;
+    if (gab > 2.5) {
+      status(`Nøglebillederne ligger ${fmt(gab, 1)} sek fra hinanden – trækker 1 billede pr. sekund ud i stedet (tager længere tid) …`, 0);
+      r = await udtræk(k.fil, { tilstand: 'sek', varighed: dur || r.varighed, status, signal });
+    }
+  } else r = await udtræk(k.fil, { tilstand, varighed: dur, status, signal });
+  k.rammer?.forEach((x) => x.url && URL.revokeObjectURL(x.url));
+  k.rammer = r.rammer; k.rammeIdx = 0;
+  k.dur = k.dur || r.varighed || (r.rammer[r.rammer.length - 1].t + 1);
+  const bm = await createImageBitmap(r.rammer[0].blob);
+  k.w0 = bm.width; k.h0 = bm.height; bm.close();
+}
 const mmss = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
 
 function bindUpload(view) {
@@ -251,7 +291,7 @@ function bindUpload(view) {
   // Læg videoer og .SRT-filer til flyvningen. SRT parres med videoen med samme filnavn (DJI_0012.MP4 ↔ DJI_0012.SRT).
   const tilføj = async (filer, { ny = false } = {}) => {
     err.hidden = true;
-    if (ny) { klip.forEach((k) => URL.revokeObjectURL(k.url)); klip = []; aktivKlip = 0; klipSpurgt = false; }
+    if (ny) { klip.forEach((k) => { URL.revokeObjectURL(k.url); k.rammer?.forEach((r) => r.url && URL.revokeObjectURL(r.url)); }); klip = []; aktivKlip = 0; klipSpurgt = false; }
     for (const f of filer.filter(erVideo)) {
       if (klip.some((k) => k.navn === f.name && k.fil.size === f.size)) continue; // samme fil to gange
       klip.push({ navn: f.name, fil: f, url: URL.createObjectURL(f), srt: null, srtNavn: null, start: null, dur: null });
@@ -269,6 +309,13 @@ function bindUpload(view) {
       v.onerror = () => { k.dur = 0; k.fejl = true; ok(); };
       v.src = k.url;
     })));
+    // Kan browseren afspille videoen? Ellers (fx HEVC/H.265 fra DJI) trækkes billeder ud med ffmpeg.wasm
+    await Promise.all(klip.filter((k) => k.kan == null).map(async (k) => {
+      const r = await kanAfspille(k.fil, k.url).catch(() => ({ ok: !k.fejl, codec: null }));
+      k.kan = r.ok; k.codec = r.codec;
+      if (!r.ok) { k.hevc = true; k.fejl = false; }
+    }));
+    klip.forEach((k) => { if (k.hevc && !k.dur && k.srt?.length) k.dur = k.srt[k.srt.length - 1].t1; });
     // Rækkefølge: efter tidspunktet i .SRT, ellers efter filnavn
     const aktivNavn = klip[aktivKlip]?.navn;
     klip.sort((a, b) => (a.start != null && b.start != null ? a.start - b.start : a.navn.localeCompare(b.navn, 'da', { numeric: true })));
@@ -288,6 +335,7 @@ function bindUpload(view) {
       <li class="${i === aktivKlip ? 'aktiv' : ''}">
         <div><b>${esc(k.navn)}</b> <span class="muted small">${k.dur ? mmss(k.dur) : ''}${k.srt?.[0]?.kl ? ` · kl. ${k.srt[0].kl}` : ''}</span></div>
         <div class="small">${k.fejl ? '⚠️ kan ikke afspilles i denne browser' : k.srt ? `✅ ${esc(k.srtNavn)}` : '⚠️ mangler .SRT (højde og GPS)'}</div>
+        ${k.hevc ? `<div class="small">${k.rammer ? `🎞️ ${k.rammer.length} billeder trukket ud af videoen` : `🎞️ ${k.codec === 'hevc' ? 'HEVC (H.265)' : 'Videoformatet'} kan ikke afspilles her – appen trækker selv billeder ud`}</div>` : ''}
         <div class="row-btns">
           ${i !== aktivKlip ? `<button type="button" class="ghost sm" data-kvis="${i}">▶ Vis</button>` : '<span class="small muted">Vises nu</span>'}
           ${!k.srt ? `<label class="file-btn small-file"><input type="file" accept=".srt,.SRT,text/plain" data-ksrt="${i}"><span>📄 Tilføj .SRT</span></label>` : ''}
@@ -312,11 +360,54 @@ function bindUpload(view) {
   const vælgKlip = (i) => {
     const k = klip[i]; if (!k) return;
     aktivKlip = i; srt = k.srt;
-    if (video.src !== k.url) video.src = k.url;
     $('#video-wrap').hidden = false;
+    $('#vid-del').hidden = !!k.hevc;
+    if (k.hevc) { if (video.getAttribute('src')) { video.removeAttribute('src'); video.load(); } visHevc(k); }
+    else { $('#hevc-del').hidden = true; $('#ramme-del').hidden = true; if (video.src !== k.url) video.src = k.url; }
     visSrt();
     $('#klip-liste').querySelectorAll('li').forEach((li, j) => li.classList.toggle('aktiv', j === i));
     visKlip();
+  };
+
+  // ---------- HEVC: billeder trækkes ud med ffmpeg.wasm og vises i en billedvælger ----------
+  const visHevc = async (k) => {
+    $('#ramme-del').hidden = !k.rammer;
+    $('#hevc-del').hidden = !!k.rammer && !hevcKører;
+    if (k.rammer) { visRamme(k, k.rammeIdx || 0); return; }
+    const hentet = await kerneHentet();
+    $('#hevc-txt').innerHTML = `🎞️ <b>${esc(k.navn)}</b> er ${k.codec === 'hevc' ? '<b>HEVC (H.265)</b>' : 'i et videoformat'}, som denne browser ikke kan afspille. Appen kan selv trække billeder ud af videoen – her på enheden, intet uploades.${hentet ? '' : ` Første gang hentes værktøjet ffmpeg (ca. ${KERNE_MB} MB) – brug gerne wifi.`}`;
+    $('#hevc-knapper').hidden = hevcKører;
+  };
+  let hevcKører = false, hevcCtrl = null;
+  const hevcStatus = (m, f) => { $('#hevc-status').hidden = false; $('#hevc-status-txt').textContent = m; const pr = $('#hevc-prog'); if (f == null) pr.removeAttribute('value'); else pr.value = Math.round(f * 100); };
+  $('#hevc-start').onclick = async () => {
+    const k = klip[aktivKlip]; if (!k?.hevc) return;
+    hevcKører = true; hevcCtrl = new AbortController(); err.hidden = true;
+    $('#hevc-knapper').hidden = true; hevcStatus('Starter …', null);
+    try {
+      await udtrækKlip(k, $('#hevc-tilstand').value, hevcStatus, hevcCtrl.signal);
+      toast(`${k.rammer.length} billeder trukket ud`);
+    } catch (e) { if (!hevcCtrl.signal.aborted) visFejl2(`Billederne kunne ikke trækkes ud: ${e.message}`); }
+    hevcKører = false; $('#hevc-status').hidden = true;
+    visKlip(); vælgKlip(aktivKlip);
+  };
+  $('#hevc-stop').onclick = () => hevcCtrl?.abort();
+  const visRamme = (k, i) => {
+    const n = k.rammer.length; i = Math.max(0, Math.min(n - 1, i)); k.rammeIdx = i;
+    const r = k.rammer[i];
+    r.url ||= URL.createObjectURL(r.blob);
+    $('#ramme-img').src = r.url;
+    const seek = $('#ramme-seek'); seek.max = n - 1; seek.value = i;
+    $('#ramme-tid').textContent = `${klip.length > 1 ? `Video ${aktivKlip + 1} · ` : ''}${mmss(r.t)} · billede ${i + 1} af ${n}`;
+  };
+  $('#ramme-seek').oninput = (e) => visRamme(klip[aktivKlip], +e.target.value);
+  $('#ramme-forr').onclick = () => visRamme(klip[aktivKlip], (klip[aktivKlip].rammeIdx || 0) - 1);
+  $('#ramme-naeste').onclick = () => visRamme(klip[aktivKlip], (klip[aktivKlip].rammeIdx || 0) + 1);
+  $('#ramme-brug').onclick = () => {
+    const k = klip[aktivKlip], r = k?.rammer?.[k.rammeIdx || 0], img = $('#ramme-img');
+    if (!r || !img.naturalWidth) return;
+    kilde = { type: 'video', meta: vedTid(k.srt, r.t), sek: r.t };
+    analyseFra(view, img, img.naturalWidth, img.naturalHeight);
   };
 
   $('#srtfil').onchange = async (e) => {
@@ -376,13 +467,22 @@ function bindUpload(view) {
     video.src = url;
   });
   let stop = false;
-  $('#fly-stop').onclick = () => { stop = true; };
+  let flyCtrl = null;
+  $('#fly-stop').onclick = () => { stop = true; flyCtrl?.abort(); };
   $('#fly-start').onclick = async () => {
-    if (!klip.length || !video.videoWidth) { visFejl('Videoen er ikke klar endnu.'); return; }
-    stop = false;
+    if (!klip.length || (!klip[aktivKlip]?.hevc && !video.videoWidth)) { visFejl('Videoen er ikke klar endnu.'); return; }
+    stop = false; flyCtrl = new AbortController();
     const valg = $('#fly-int').value, prog = $('#fly-prog'), txt = $('#fly-txt');
     $('#fly-start').disabled = true; $('#fly-stop').hidden = false; prog.hidden = false;
-    const brug = klip.filter((k) => !k.fejl && k.dur);
+    const brug = klip.filter((k) => !k.fejl && (k.dur || k.hevc));
+    // HEVC-videoer: træk billeder ud først (med ffmpeg.wasm)
+    for (const k of brug.filter((x) => x.hevc && !x.rammer)) {
+      if (stop) break;
+      try {
+        await udtrækKlip(k, 'auto', (m, f) => { txt.textContent = m; if (f == null) prog.removeAttribute('value'); else prog.value = Math.round(f * 100); }, flyCtrl.signal);
+      } catch (e) { if (!stop) txt.textContent = `${k.navn}: billederne kunne ikke trækkes ud (${e.message}).`; }
+    }
+    if (stop) { $('#fly-start').disabled = false; $('#fly-stop').hidden = true; prog.hidden = true; txt.textContent = 'Stoppet.'; visKlip(); return; }
     if (brug.some((k) => !k.srt)) txt.textContent = 'Uden .SRT-fil kender appen ikke højden – størrelser kræver, at du skriver flyvehøjden bagefter.';
     flyvning = { billeder: [], klip: brug.map((k) => k.navn) };
     const model = DRONER.find((d) => d.id === droneValg()) || DRONER[0];
@@ -394,6 +494,8 @@ function bindUpload(view) {
       let tider = [];
       if (valg === 'auto' && k.srt?.length) tider = vælgTider(k.srt, k.dur, w, h, (e) => (e.alt ? meterPrPixel(e.alt, model.hfov, w0) / sc : null), vedTid);
       else { const trin = valg === 'auto' ? 1 : +valg; for (let t = 0.5; t < k.dur; t += trin) tider.push(t); }
+      // Udtrukne billeder: brug det nærmeste billede (hvert billede kun én gang)
+      if (k.rammer) { const set = new Set(); tider = tider.map((t) => nærmeste(k.rammer, t)).filter((r) => !set.has(r) && set.add(r)).map((r) => r.t); }
       return { k, w0, h0, sc, w, h, tider };
     });
     if (valg === 'auto' && brug.some((k) => !k.srt)) txt.textContent = 'Videoer uden .SRT-fil: et billede hvert sekund.';
@@ -401,14 +503,14 @@ function bindUpload(view) {
     let nr = 0, forskud = 0; // uden tid i .SRT lægges videoerne efter hinanden
     for (const [ki, p] of plan.entries()) {
       if (stop) break;
-      try { await indlæs(p.k.url); } catch { continue; }
+      if (!p.k.rammer) { try { await indlæs(p.k.url); } catch { continue; } }
       aktivKlip = klip.indexOf(p.k); srt = p.k.srt;
       const cv = document.createElement('canvas'); cv.width = p.w; cv.height = p.h;
       const ctx = cv.getContext('2d', { willReadFrequently: true });
       for (const t of p.tider) {
         if (stop) break;
-        await new Promise((ok) => { video.onseeked = ok; video.currentTime = t; });
-        ctx.drawImage(video, 0, 0, p.w, p.h);
+        if (p.k.rammer) { const bm = await createImageBitmap(nærmeste(p.k.rammer, t).blob); ctx.drawImage(bm, 0, 0, p.w, p.h); bm.close(); }
+        else { await new Promise((ok) => { video.onseeked = ok; video.currentTime = t; }); ctx.drawImage(video, 0, 0, p.w, p.h); }
         const meta = vedTid(p.k.srt, t);
         const alt = meta?.alt ?? (Number.isFinite(manuelHøjde) ? manuelHøjde : null);
         const mPrPx = alt ? meterPrPixel(alt, model.hfov, p.w0) / p.sc : null;
@@ -444,7 +546,7 @@ function bindUpload(view) {
     $('#fly-start').disabled = false; $('#fly-stop').hidden = true; prog.hidden = true;
     txt.textContent = stop ? 'Stoppet. Du kan rette de billeder, der nåede at blive analyseret.' : `Færdig!${plan.length > 1 ? ` ${plan.length} videoer analyseret samlet.` : ''} Gå billederne igennem nedenfor.`;
     if (flyvning.info && !flyvning.info.matchet && flyvning.info.par) txt.textContent += ' Billederne kunne ikke matches – positionerne er kun fra GPS.';
-    visKlip();
+    visKlip(); vælgKlip(aktivKlip);
     tegnFlyResultat(view);
     if (flyvning.billeder.length) visFlyBillede(view, 0);
   };

@@ -11,7 +11,7 @@ import { omdøbTigernødder } from './fisk.js';
 startTidsfelter();
 omdøbTigernødder();
 
-const VERSION = '0.27.0';
+const VERSION = '0.28.0';
 
 const routes = {
   fangster: {
