@@ -1,6 +1,6 @@
 // Service worker: gemmer app-filerne, så appen virker offline.
 // Hæv versionsnummeret, når filerne ændres, så telefonen henter de nye.
-const CACHE = 'fiske-app-v39';
+const CACHE = 'fiske-app-v40';
 const FILES = [
   './',
   './index.html',

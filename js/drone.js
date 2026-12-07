@@ -28,6 +28,19 @@ let aktivKlip = 0, klipSpurgt = false;
 const STR = [[0, 50, 'Under 50 cm', '#4fc3f7'], [50, 70, '50–70 cm', '#81c784'], [70, 90, '70–90 cm', '#ffb74d'], [90, 999, 'Over 90 cm', '#e57373']];
 export const størrelsesKlasse = (cm) => STR.find(([a, b]) => cm >= a && cm < b) || null;
 export { STR };
+// Højde over vandet og sigtbarhed (gemmes på enheden). Sigtbarheden afhænger både af vandet og af vejret:
+// i gråt, overskyet vejr spejler himlen sig, og man ser mest ryggen – også i klart vand.
+const KLARHED = {
+  klart: { navn: 'Godt – sol og klart vand, hele fisken ses', kort: 'god sigt', synlig: 1 },
+  let: { navn: 'Middel – lidt dis eller let uklart vand', kort: 'middel sigt', synlig: 0.75 },
+  uklart: { navn: 'Dårligt – overskyet/gråt eller uklart vand, kun ryggen ses', kort: 'dårlig sigt', synlig: 0.55 }, // målt på Scoopis 60–90 cm karper i 21,5 m, gråt vejr (15–20 px)
+};
+const indst = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
+const startHøjde = () => parseFloat(String(indst('drone-start', '0')).replace(',', '.')) || 0;
+const klarhed = () => (KLARHED[indst('drone-klarhed', 'let')] ? indst('drone-klarhed', 'let') : 'let');
+const synlig = () => KLARHED[klarhed()].synlig;
+// Så lang ser en karpe på 65 cm ud på billedet (kun den synlige del)
+const forventetLen = (mPrPx) => Math.max(8, Math.min(200, Math.round((0.65 * synlig()) / mPrPx)));
 const droneValg = () => { try { return localStorage.getItem('drone-model') || 'mini3pro'; } catch { return 'mini3pro'; } };
 
 export async function mount(view) {
@@ -62,6 +75,13 @@ export async function mount(view) {
         <input type="file" id="srtfil" accept=".srt,.SRT,text/plain,application/x-subrip" multiple>
         <span>📄 Tilføj .SRT-fil til videoen (højde og GPS)</span>
       </label>
+      <details class="tune hv-boks" id="hv-boks">
+        <summary>⚙️ Højde over vandet og sigtbarhed: <b id="hv-sum"></b></summary>
+        <label>Dronen lettede <input type="text" inputmode="decimal" id="start-h" class="kort-input" placeholder="0" value="${esc(String(startHøjde() || ''))}"> m over vandet</label>
+        <p class="muted small">.SRT-filen måler højden fra der, hvor dronen lettede. Lettede du fx fra en bakke 2,5 m over vandet, så skriv 2,5.</p>
+        <label>Hvor godt kan man se fiskene? <select id="klarhed">${Object.entries(KLARHED).map(([k, v]) => `<option value="${k}" ${k === klarhed() ? 'selected' : ''}>${v.navn}</option>`).join('')}</select></label>
+        <p class="muted small">I gråt, overskyet vejr spejler himlen sig i vandet – så ses kun en del af fisken (mest ryggen), også når vandet er klart. Det samme gælder uklart vand. Appen leder så efter mindre skygger og regner om til fiskens rigtige længde.</p>
+      </details>
       <div id="klip-boks" class="klip-boks" hidden>
         <h3>🎞️ Videoer fra flyvningen</h3>
         <ol id="klip-liste" class="klip-liste"></ol>
@@ -298,6 +318,10 @@ function bindUpload(view) {
   const err = $('#fil-err');
 
   const visFejl2 = (msg) => { err.textContent = msg; err.hidden = false; };
+  const visHv = () => { $('#hv-sum').textContent = `${startHøjde() ? `+${fmt(startHøjde(), 1)} m · ` : ''}${KLARHED[klarhed()].kort}`; };
+  visHv();
+  $('#start-h').onchange = (e) => { const v = parseFloat(String(e.target.value).replace(',', '.')); try { localStorage.setItem('drone-start', Number.isFinite(v) ? String(v) : '0'); } catch { /* ok */ } visHv(); state?.genberegn?.(); };
+  $('#klarhed').onchange = (e) => { try { localStorage.setItem('drone-klarhed', e.target.value); } catch { /* ok */ } visHv(); state?.genberegn?.(); };
   const visFejl = (msg) => { err.textContent = msg; err.hidden = false; $('#video-wrap').hidden = true; };
   const visSrt = () => {
     const k = klip[aktivKlip];
@@ -511,7 +535,7 @@ function bindUpload(view) {
       const w0 = k.w0 || video.videoWidth, h0 = k.h0 || video.videoHeight, sc = Math.min(1, MAX_W / w0);
       const w = Math.round(w0 * sc), h = Math.round(h0 * sc);
       let tider = [];
-      if (valg === 'auto' && k.srt?.length) tider = vælgTider(k.srt, k.dur, w, h, (e) => (e.alt ? meterPrPixel(e.alt, model.hfov, w0) / sc : null), vedTid);
+      if (valg === 'auto' && k.srt?.length) tider = vælgTider(k.srt, k.dur, w, h, (e) => (e.alt ? meterPrPixel(e.alt + startHøjde(), model.hfov, w0) / sc : null), vedTid);
       else { const trin = valg === 'auto' ? 1 : +valg; for (let t = 0.5; t < k.dur; t += trin) tider.push(t); }
       // Udtrukne billeder: brug det nærmeste billede (hvert billede kun én gang)
       if (k.rammer) { const set = new Set(); tider = tider.map((t) => nærmeste(k.rammer, t)).filter((r) => !set.has(r) && set.add(r)).map((r) => r.t); }
@@ -531,9 +555,9 @@ function bindUpload(view) {
         if (p.k.rammer) { const bm = await createImageBitmap(nærmeste(p.k.rammer, t).blob); ctx.drawImage(bm, 0, 0, p.w, p.h); bm.close(); }
         else { await new Promise((ok) => { video.onseeked = ok; video.currentTime = t; }); ctx.drawImage(video, 0, 0, p.w, p.h); }
         const meta = vedTid(p.k.srt, t);
-        const alt = meta?.alt ?? (Number.isFinite(manuelHøjde) ? manuelHøjde : null);
+        const alt = meta?.alt != null ? meta.alt + startHøjde() : (Number.isFinite(manuelHøjde) ? manuelHøjde : null);
         const mPrPx = alt ? meterPrPixel(alt, model.hfov, p.w0) / p.sc : null;
-        const len = mPrPx ? Math.max(8, Math.min(200, Math.round(0.65 / mPrPx))) : +view.querySelector('#len').value;
+        const len = mPrPx ? forventetLen(mPrPx) : +view.querySelector('#len').value;
         const id = ctx.getImageData(0, 0, p.w, p.h);
         const markers = findMedModel(id.data, p.w, p.h, len, +view.querySelector('#sens').value, mPrPx);
         const blob = await new Promise((ok) => cv.toBlob(ok, 'image/jpeg', 0.8));
@@ -728,7 +752,7 @@ function analyseFra(view, source, w0, h0, forvalg = null) {
     tryk: view.querySelector('input[name=tryk]:checked')?.value || 'karpe', fp: null, grode: null, grodeSpots: [], spotsHer: [], visGrode: view.querySelector('#vis-grode').checked };
   $('#ana').hidden = false;
   const meta = kilde?.meta || null;
-  $('#alt').value = meta?.alt != null ? fmt(meta.alt, 1) : $('#alt').value;
+  $('#alt').value = meta?.alt != null ? fmt(meta.alt + startHøjde(), 1) : $('#alt').value;
   $('#ret').value = meta?.retning != null ? Math.round(meta.retning) : '';
   const opdaterGeo = (saetLaengde) => {
     const model = DRONER.find((d) => d.id === $('#model').value) || DRONER[0];
@@ -737,9 +761,9 @@ function analyseFra(view, source, w0, h0, forvalg = null) {
     const mPrPx = Number.isFinite(alt) && alt > 0 ? meterPrPixel(alt, model.hfov, w0) / scale : null; // pr. arbejdspixel
     state.mPrPx = mPrPx;
     state.geo = mPrPx && meta?.lat != null ? { lat: meta.lat, lon: meta.lon, alt, mPrPx, retning: Number.isFinite(ret) ? ret : null } : null;
-    if (saetLaengde && mPrPx) $('#len').value = Math.max(8, Math.min(200, Math.round(0.65 / mPrPx)));
+    if (saetLaengde && mPrPx) $('#len').value = forventetLen(mPrPx);
     const dele = [];
-    dele.push(mPrPx ? `📏 ${fmt(mPrPx * 100, 2)} cm pr. pixel (højde ${fmt(alt, 1)} m)` : '📏 Ingen højde: angiv flyvehøjden under "Målestok og position" for at få karpernes længde i cm.');
+    dele.push(mPrPx ? `📏 ${fmt(mPrPx * 100, 2)} cm pr. pixel (${fmt(alt, 1)} m over vandet${meta?.alt != null && startHøjde() ? ` = ${fmt(meta.alt, 1)} + ${fmt(startHøjde(), 1)}` : ''}) · ${KLARHED[klarhed()].kort}` : '📏 Ingen højde: angiv flyvehøjden under "Målestok og position" for at få karpernes længde i cm.');
     dele.push(meta?.lat != null ? `📍 GPS ${meta.lat.toFixed(5)}, ${meta.lon.toFixed(5)}` : '📍 Ingen GPS (kan ikke lægges på søkortet)');
     if (meta?.lat != null) dele.push(Number.isFinite(ret) ? `🧭 Retning ${Math.round(ret)}°${meta?.retningKilde && Math.round(meta.retning) === Math.round(ret) ? ` (fra ${meta.retningKilde})` : ''}` : '🧭 Retning ukendt: indtast den, ellers antages nord opad');
     if (meta?.pitch != null && meta.pitch > -80) dele.push(`⚠️ Kameraet hælder (${Math.round(meta.pitch)}°). Størrelser og positioner bliver upræcise.`);
@@ -749,6 +773,8 @@ function analyseFra(view, source, w0, h0, forvalg = null) {
   $('#model').onchange = () => { try { localStorage.setItem('drone-model', $('#model').value); } catch {} opdaterGeo(true); run(); };
   $('#alt').onchange = () => { opdaterGeo(true); run(); hentSpotsHer(); if (state.fp) state.fp.rPx = rPx(); };
   $('#ret').onchange = () => { opdaterGeo(false); hentSpotsHer(); };
+  // Ny starthøjde eller klarhed: regn målestok, forventet størrelse og fund om
+  state.genberegn = () => { if (meta?.alt != null) $('#alt').value = fmt(meta.alt + startHøjde(), 1); opdaterGeo(true); run(); hentSpotsHer(); };
   opdaterGeo(true);
 
   // Dato, kl. og sted udfyldes, hvis billedet/videoen fortæller det
@@ -1021,7 +1047,7 @@ function findMedModel(data, w, h, len, sens, mPrPx) {
   const t = tærskel(sens);
   return k.map((c) => ({ ...c, p: sandsynlighed(c.e) }))
     .filter((c) => c.p >= t)
-    .map(({ e, ...c }) => ({ ...c, n: 1, status: 'maaske', cm: mPrPx ? Math.round(c.lengthPx * mPrPx * 100) : null, farve: kropFarve(data, w, h, c) }));
+    .map(({ e, ...c }) => ({ ...c, n: 1, status: 'maaske', cm: mPrPx ? Math.round((c.lengthPx * mPrPx * 100) / synlig()) : null, farve: kropFarve(data, w, h, c) }));
 }
 
 const antal = () => state.markers.reduce((s, m) => s + m.n, 0);
