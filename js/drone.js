@@ -11,6 +11,7 @@ import { klassificer, andele, findSpots, tegnOverlay, tegnSpots, tjekFoderplads,
 import { placer, bevægelse, vælgTider, tegnMosaik, pilXY, kropFarve, halvBillede } from './mosaik.js';
 import { lasExif } from './exif.js';
 import { hentManglende } from './vejr.js';
+import { visDelDialog, importér, importérTekst, deltTekst } from './deling.js';
 import { kanAfspille, udtræk, kerneHentet, KERNE_MB } from './hevc.js';
 import { kandidater } from './karpefinder.js';
 import { sandsynlighed, tærskel } from './karpemodel.js';
@@ -197,6 +198,10 @@ export async function mount(view) {
 
     <section class="card">
       <h2>Gemte analyser <span class="muted">(${gemte.length})</span></h2>
+      <div class="row-btns del-top">
+        <label class="file-btn small-file"><input type="file" id="aabn-delt" accept=".html,.htm,.json,text/html,application/json"><span>📥 Åbn delt fil</span></label>
+      </div>
+      <p class="muted small">Del en analyse eller hele flyvningen med 📤 – du får én fil, som vennen kan åbne i en browser (også uden appen) eller her under 📥 Åbn delt fil.</p>
       ${gemte.length ? `<ul class="drone-list">${gemte.map(item).join('')}</ul>` : '<p class="muted">Ingen endnu.</p>'}
     </section>`;
 
@@ -209,9 +214,10 @@ function item(d) {
     <li data-id="${d.id}">
       <img alt="" data-img="${d.id}">
       <div>
-        <b>🧩 Søkort-mosaik</b> · ${d.count} karper${d.bevæger ? ` · ${d.bevæger} svømmer` : ''}${d.bounds ? ' <span class="tag">📍 på søkort</span>' : ''}<br>
+        <b>🧩 Søkort-mosaik</b> · ${d.count} karper${d.bevæger ? ` · ${d.bevæger} svømmer` : ''}${d.bounds ? ' <span class="tag">📍 på søkort</span>' : ''}${deltTekst(d)}<br>
         <span class="muted small">${esc(d.place || 'Uden sted')} · ${datoTekst(d.date)}${d.kl ? ` kl. ${d.kl}` : ''} · ${d.billeder} billeder${d.videoer > 1 ? ` fra ${d.videoer} videoer` : ''}</span>
-        <div class="row-btns"><button type="button" class="ghost sm" data-open="${d.id}">Vis</button>
+        <div class="row-btns">${d.image ? `<button type="button" class="ghost sm" data-open="${d.id}">Vis</button>` : ''}
+        <button type="button" class="ghost sm" data-del-share="${d.id}">📤 Del flyvningen</button>
         <button type="button" class="ghost sm danger" data-del="${d.id}">Slet</button></div>
       </div>
     </li>`;
@@ -219,12 +225,13 @@ function item(d) {
     <li data-id="${d.id}">
       <img alt="" data-img="${d.id}">
       <div>
-        <b>${d.count} karper</b> <span class="muted small">(estimat)</span>${d.geo ? ' <span class="tag">📍 på søkort</span>' : ''}<br>
+        <b>${d.count} karper</b> <span class="muted small">(estimat)</span>${d.geo ? ' <span class="tag">📍 på søkort</span>' : ''}${deltTekst(d)}<br>
         <span class="muted small">${esc(d.place || 'Uden sted')} · ${datoTekst(d.date)}${d.kl ? ` kl. ${d.kl}` : ''}</span>
         ${d.grode?.spots?.length ? `<br><span class="small">🌿 ${d.grode.spots.length} grødefri${d.grode.spots.length > 1 ? 'e' : 't'} spot${d.grode.spots.length > 1 ? 's' : ''} · grøde ${Math.round((d.grode.andele?.grode || 0) * 100)} %</span>` : ''}
         ${d.foder ? `<br><span class="small">🎯 Foderplads: ${d.foder.sikre + d.foder.maaske} karper, ${d.foder.lyst} % lyst vand</span>` : ''}
         ${d.note ? `<br><span class="small">${esc(d.note)}</span>` : ''}
-        <div class="row-btns"><button type="button" class="ghost sm" data-open="${d.id}">Vis</button>
+        <div class="row-btns">${d.image ? `<button type="button" class="ghost sm" data-open="${d.id}">Vis</button>` : ''}
+        <button type="button" class="ghost sm" data-del-share="${d.id}">📤 Del</button>
         <button type="button" class="ghost sm danger" data-del="${d.id}">Slet</button></div>
       </div>
     </li>`;
@@ -241,6 +248,16 @@ function bindList(view, gemte, root) {
     const u = URL.createObjectURL(d.image);
     window.open(u, '_blank');
   });
+  view.querySelectorAll('[data-del-share]').forEach((b) => b.onclick = () => {
+    const d = gemte.find((x) => x.id === b.dataset.delShare);
+    if (d.type === 'mosaik' && d.flyId) visDelDialog({ flyId: d.flyId, sted: d.place }, 'Del overflyvningen');
+    else visDelDialog({ ids: [d.id], sted: d.place }, 'Del analysen');
+  });
+  view.querySelector('#aabn-delt').onchange = async (e) => {
+    const f = e.target.files[0]; e.target.value = '';
+    if (!f) return;
+    try { const r = await importér(f); toast(`📥 ${importérTekst(r)}`); mount(root); } catch (er) { toast(er.message); }
+  };
   view.querySelectorAll('[data-del]').forEach((b) => b.onclick = async () => {
     if (!confirm('Slet denne analyse?')) return;
     await db.remove('drone', b.dataset.del);
