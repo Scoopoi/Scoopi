@@ -14,7 +14,7 @@ import { hentManglende } from './vejr.js';
 import { visDelDialog, importér, importérTekst, deltTekst } from './deling.js';
 import { kanAfspille, udtræk, kerneHentet, KERNE_MB } from './hevc.js';
 import { kandidater } from './karpefinder.js';
-import { sandsynlighed, tærskel } from './karpemodel.js';
+import { sandsynlighed, tærskel, SMAA_GRAENSE } from './karpemodel.js';
 
 const MAX_W = 1280; // arbejdsbredde i pixels
 
@@ -1043,10 +1043,17 @@ function gemFlyBillede() {
 
 // Find karper: kandidater (lyse og mørke) + den trænede model. Alle fund er "måske".
 function findMedModel(data, w, h, len, sens, mPrPx) {
-  const { kandidater: k } = kandidater(data, w, h, { len });
-  const t = tærskel(sens);
-  return k.map((c) => ({ ...c, p: sandsynlighed(c.e) }))
-    .filter((c) => c.p >= t)
+  // Små/svage fisk (fx højt oppe eller gråt vejr) har deres egen model og flere kandidater
+  const smaa = len < SMAA_GRAENSE;
+  const { kandidater: k } = kandidater(data, w, h, smaa ? { len, maks: 2500, rang: 'lokal' } : { len });
+  const t = tærskel(sens, smaa);
+  let fund = k.map((c) => ({ ...c, p: sandsynlighed(c.e, smaa) })).filter((c) => c.p >= t);
+  if (smaa) { // flere fund på samme lille fisk → behold det bedste
+    const behold = [];
+    for (const c of fund.sort((a, b) => b.p - a.p)) if (!behold.some((v) => Math.hypot(v.x - c.x, v.y - c.y) < Math.max(8, 0.8 * len))) behold.push(c);
+    fund = behold;
+  }
+  return fund
     .map(({ e, ...c }) => ({ ...c, n: 1, status: 'maaske', cm: mPrPx ? Math.round((c.lengthPx * mPrPx * 100) / synlig()) : null, farve: kropFarve(data, w, h, c) }));
 }
 
