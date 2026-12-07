@@ -158,7 +158,8 @@ export function bevægelse(billeder, info) {
   const links = [];
   for (let i = 1; i < billeder.length; i++) {
     const a = billeder[i - 1], b = billeder[i];
-    const dt = Math.max(0.2, b.t - a.t);
+    const dt = Math.max(0.2, (b.tAbs ?? b.t) - (a.tAbs ?? a.t));
+    const kunStille = dt > 8; // lang pause (fx mellem to videoer): fisk kan have flyttet sig for langt til at følge
     const maks = info.metrisk ? Math.min(3, 0.4 + 0.8 * dt) : b.w * 0.05;
     const par = [];
     for (const [ia, ma] of a.markers.entries()) {
@@ -174,7 +175,10 @@ export function bevægelse(billeder, info) {
           if (f > Math.max(14, 0.45 * Math.max(Math.hypot(...ma.farve), Math.hypot(...mb.farve)))) continue;
         }
         if (d >= stille) {
+          if (kunStille) continue;
           if (!tydelig(ma) || !tydelig(mb)) continue; // svage fund kan ikke bruges som bevis for bevægelse
+          // En fisk, der svømmer, efterlader et tomt sted: ligger "fisken" der stadig på det andet billede, har den ikke flyttet sig
+          if (ligerDerStadig(a, ma, b) || ligerDerStadig(b, mb, a)) continue;
           // En fisk svømmer med hovedet forrest: flytningen skal gå langs kroppen, og kroppen skal pege samme vej på begge billeder
           const ka = krop(a, ma), kb = krop(b, mb);
           if (ka != null && kb != null && vinkelForskel(ka, kb) > 35) continue;
@@ -231,6 +235,40 @@ function krop(b, m) {
   const th = rad(b.th), dx = Math.cos(m.vinkel), dy = Math.sin(m.vinkel);
   const e = dx * Math.cos(th) - dy * Math.sin(th), n = -(dx * Math.sin(th) + dy * Math.cos(th));
   return ((Math.atan2(e, n) * 180) / Math.PI + 360) % 180;
+}
+// Halv opløsning (RGBA) af et billede – nok til at se kroppens farve
+export function halvBillede(data, w, h) {
+  const W = Math.floor(w / 2), H = Math.floor(h / 2), ud = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = ((y * 2) * w + x * 2) * 4, j = (y * W + x) * 4;
+    ud[j] = data[i]; ud[j + 1] = data[i + 1]; ud[j + 2] = data[i + 2]; ud[j + 3] = 255;
+  }
+  return { data: ud, w: W, h: H, f: 0.5 };
+}
+// Kroppens farve minus vandet ved siden af (bruges til at genkende samme fisk på næste billede)
+export function kropFarve(data, w, h, c, f = 1) {
+  const L = (c.lengthPx || 20) * f, dx = Math.cos(c.vinkel || 0), dy = Math.sin(c.vinkel || 0);
+  const x0 = c.x * f, y0 = c.y * f;
+  const k = [0, 0, 0], b = [0, 0, 0]; let nk = 0, nb = 0;
+  const læg = (arr, x, y) => { x = Math.round(x); y = Math.round(y); if (x < 0 || y < 0 || x >= w || y >= h) return 0; const i = (y * w + x) * 4; arr[0] += data[i]; arr[1] += data[i + 1]; arr[2] += data[i + 2]; return 1; };
+  const trin = Math.max(1, L / 12);
+  for (let t = -L * 0.3; t <= L * 0.3; t += trin) {
+    nk += læg(k, x0 + t * dx, y0 + t * dy);
+    for (const sd of [L * 0.28, -L * 0.28]) nb += læg(b, x0 + t * dx - sd * dy, y0 + t * dy + sd * dx);
+  }
+  if (!nk || !nb) return null;
+  return k.map((v, i) => Math.round(v / nk - b[i] / nb));
+}
+// Ser det andet billede stadig det samme på fiskens gamle plads?
+function ligerDerStadig(fra, m, til) {
+  if (!til.px || !m.farve) return false;
+  const styrke = Math.hypot(...m.farve);
+  if (styrke < 6) return false;
+  const q = fraVerden(til, m.W);
+  const vinkel = (m.vinkel || 0) + rad(fra.th - til.th);
+  const f = kropFarve(til.px.data, til.px.w, til.px.h, { x: q.x, y: q.y, vinkel, lengthPx: m.lengthPx }, til.px.f);
+  if (!f) return false;
+  return Math.hypot(...f.map((v, i) => v - m.farve[i])) < styrke * 0.5;
 }
 const tydelig = (m) => m.status === 'sikker' || m.p == null || m.p >= 0.45;
 const vinkelForskel = (a, b) => { const d = Math.abs(a - b) % 180; return Math.min(d, 180 - d); };
