@@ -192,7 +192,9 @@ export async function mount(view) {
         <div class="actions">
           <button type="submit" id="gem-knap">Gem analyse</button>
           <button type="button" class="ghost" id="dl">Hent billede</button>
+          <button type="button" class="ghost" id="traen">🧠 Send til træning</button>
         </div>
+        <p class="muted small">🧠 <b>Send til træning</b> laver en fil med billedet (uden ringe) og dine markeringer. Upload den i chatten med Claude, så tælleren kan lære at finde fisk som dem, du har markeret. Fjern de blå "måske", der ikke er fisk, før du sender.</p>
       </form>
     </section>
 
@@ -844,11 +846,14 @@ function analyseFra(view, source, w0, h0, forvalg = null) {
       hentSpotsHer();
       return;
     }
-    const rad = Math.max(10, state.settings.len * 0.6) * Math.max(1, w / r.width);
-    const i = state.markers.findIndex((m) => Math.hypot(m.x - x, m.y - y) < rad);
+    // Et tryk rammer en ring, der ligger under fingeren (ca. 10 px på skærmen – zoom ind med to fingre ved meget tætte fisk) – uanset karpens længde,
+    // så fisk, der står tæt, kan markeres hver for sig. Nærmeste ring vælges.
+    const rad = 10 * (w / r.width);
+    let i = -1, bedst = rad;
+    state.markers.forEach((m, k) => { const d = Math.hypot(m.x - x, m.y - y); if (d < bedst) { bedst = d; i = k; } });
     // måske → sikker → fjernet; tomt sted → ny sikker karpe
     if (i >= 0) { const m = state.markers[i]; if (m.status === 'maaske') m.status = 'sikker'; else state.markers.splice(i, 1); }
-    else state.markers.push({ x, y, n: 1, manual: true, status: 'sikker', cm: state.mPrPx ? Math.round(state.settings.len * state.mPrPx * 100) : null });
+    else state.markers.push({ x, y, n: 1, manual: true, status: 'sikker', cm: null }); // egen markering: længden er ikke målt
     gemFlyBillede();
     if (state.fp) visFoder(view);
     draw(view, false);
@@ -885,6 +890,34 @@ function analyseFra(view, source, w0, h0, forvalg = null) {
     toast(state.geo ? 'Gemt – og lagt på søkortet' : 'Analysen er gemt');
     state = null;
     mount(view.closest('main') || view);
+  };
+  $('#traen').onclick = async () => {
+    const knap = $('#traen'); knap.disabled = true; knap.textContent = 'Laver filen …';
+    try {
+      const tilUrl = (blob) => new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(blob); });
+      const ud = (m) => ({ x: Math.round(m.x * 10) / 10, y: Math.round(m.y * 10) / 10, status: m.status || 'sikker', manual: !!m.manual, n: m.n || 1 });
+      const f = $('#save-form');
+      let billeder;
+      if (state.flyIdx != null && flyvning) {
+        gemFlyBillede();
+        // Hele overflyvningen: billeder, hvor du har sat eller bekræftet fisk (+ det billede, du står på)
+        billeder = await Promise.all(flyvning.billeder.filter((b, i) => i === state.flyIdx || b.markers.some((m) => m.manual || m.status === 'sikker'))
+          .map(async (b) => ({ navn: `${flyvning.klip?.[b.klip] || 'video'} ${b.t.toFixed(1)} s`, w: b.w, h: b.h, mPrPx: b.mPrPx, alt: b.alt, meta: b.meta ? { lat: b.meta.lat, lon: b.meta.lon, dato: b.meta.dato, kl: b.meta.kl } : null, kilde: { video: flyvning.klip?.[b.klip] || null, sek: b.t }, markers: b.markers.map(ud), jpeg: await tilUrl(b.blob) })));
+      } else {
+        const blob = await new Promise((ok) => state.base.toBlob(ok, 'image/jpeg', 0.92));
+        billeder = [{ navn: kilde?.sek != null ? `video ${kilde.sek.toFixed(1)} s` : 'billede', w, h, mPrPx: state.mPrPx, alt: parseFloat(String($('#alt').value).replace(',', '.')) || null,
+          meta: kilde?.meta ? { lat: kilde.meta.lat, lon: kilde.meta.lon, dato: kilde.meta.dato, kl: kilde.meta.kl } : null, kilde: kilde ? { type: kilde.type, sek: kilde.sek ?? null } : null, markers: state.markers.map(ud), jpeg: await tilUrl(blob) }];
+      }
+      const pakke = { app: 'Karpeloggen', type: 'træning', version: 1, laget: new Date().toISOString(), sted: f.place.value.trim() || null, billeder };
+      const navn = `karpe-traening-${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')}.json`;
+      const fil = new File([JSON.stringify(pakke)], navn, { type: 'application/json' });
+      const antal = billeder.reduce((s2, b) => s2 + b.markers.filter((m) => m.status === 'sikker').length, 0);
+      let delt = false;
+      try { if (navigator.canShare?.({ files: [fil] })) { await navigator.share({ files: [fil], title: navn }); delt = true; } } catch (e) { if (e.name === 'AbortError') delt = true; }
+      if (!delt) { const a = document.createElement('a'); a.href = URL.createObjectURL(fil); a.download = navn; a.hidden = true; document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000); }
+      toast(`${billeder.length} billede${billeder.length === 1 ? '' : 'r'} med ${antal} fisk – upload filen i chatten med Claude`);
+    } catch (e) { toast('Filen kunne ikke laves: ' + e.message); }
+    knap.disabled = false; knap.textContent = '🧠 Send til træning';
   };
   $('#dl').onclick = async () => {
     const blob = await billedeBlob();
@@ -1020,7 +1053,7 @@ function draw(view, calib) {
     ctx.beginPath(); ctx.arc(state.fp.x, state.fp.y, state.fp.rPx, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); ctx.setLineDash([]);
   }
   ctx.restore();
-  const r = Math.max(7, len * 0.22); // lille ring midt på fisken, så tætte stimer kan ses
+  const r = Math.max(5, Math.min(10, len * 0.22)); // lille ring midt på fisken, så tætte stimer kan ses
   const lw = Math.max(2, w / 500);
   ctx.lineWidth = lw;
   ctx.font = `bold ${Math.max(11, Math.min(18, Math.round(len * 0.14)))}px system-ui, sans-serif`;
