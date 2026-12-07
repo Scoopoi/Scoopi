@@ -1,6 +1,6 @@
 // Service worker: gemmer app-filerne, så appen virker offline.
 // Hæv versionsnummeret, når filerne ændres, så telefonen henter de nye.
-const CACHE = 'fiske-app-v36';
+const CACHE = 'fiske-app-v37';
 const FILES = [
   './',
   './index.html',
@@ -27,10 +27,18 @@ const FILES = [
   './js/mosaik.js',
   './js/spots.js',
   './js/varmekort.js',
+  './js/hevc.js',
   './js/kortvaelger.js',
   './js/kort.js',
   './vendor/leaflet/leaflet.js',
   './vendor/leaflet/leaflet.css',
+  './vendor/ffmpeg/index.js',
+  './vendor/ffmpeg/classes.js',
+  './vendor/ffmpeg/const.js',
+  './vendor/ffmpeg/errors.js',
+  './vendor/ffmpeg/types.js',
+  './vendor/ffmpeg/utils.js',
+  './vendor/ffmpeg/worker.js',
   './js/util.js',
   './js/vejr.js',
   './manifest.webmanifest',
@@ -51,7 +59,7 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && !k.startsWith('ffmpeg-core')).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });

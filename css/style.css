@@ -493,3 +493,10 @@ select:disabled { opacity: .5; }
 .klip-liste li.klip-sum { list-style: none; border: 0; margin-left: -20px; }
 .klip-spoerg { border: 2px solid var(--guld, #f2c14e); border-radius: 10px; padding: 8px 12px; margin: 8px 0; }
 .klip-spoerg p { margin: 4px 0 8px; }
+
+/* HEVC: billeder trukket ud med ffmpeg.wasm */
+.hevc-del { border: 2px solid var(--guld, #f2c14e); border-radius: 10px; padding: 8px 12px; margin: 8px 0; }
+.hevc-del p { margin: 4px 0 8px; }
+.hevc-del progress { width: 100%; }
+#ramme-img { width: 100%; border-radius: 10px; background: #000; margin-top: 8px; max-height: 60vh; object-fit: contain; display: block; }
+#ramme-seek { width: 100%; }
