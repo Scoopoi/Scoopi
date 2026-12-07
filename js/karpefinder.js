@@ -209,7 +209,7 @@ export function findKarper(data, w, h, { len = 80, sens = 55, tone = 'lys', ingr
 // ======================================================================
 export const EGENSKABER = ['styrke', 'mørk', 'længde', 'tværs', 'kant', 'uro', 'dR', 'dG', 'dB', 'mætning', 'lys', 'baggrund', 'skæv', 'dækning'];
 
-export function kandidater(data, w, h, { len = 60, maks = 400 } = {}) {
+export function kandidater(data, w, h, { len = 60, maks = 400, rang = 'raa' } = {}) {
   const n = w * h;
   const f = Math.min(1, 40 / len);
   const Lf = new Float32Array(n), Rf = new Float32Array(n), Gf = new Float32Array(n), Bf = new Float32Array(n), Vf = new Float32Array(n);
@@ -285,9 +285,11 @@ export function kandidater(data, w, h, { len = 60, maks = 400 } = {}) {
   }
   // Toppe (non-max suppression) med lav tærskel → mange kandidater, modellen sorterer
   const T0 = 0.9 * sigma, rad = Math.max(2, Math.round(ls * 0.45));
-  const idx = [];
-  for (let i = 0; i < N; i++) if (R[i] > T0) idx.push(i);
-  idx.sort((p, q) => R[q] - R[p]);
+  // rang 'raa': stærkeste kontrast først (store, tydelige karper).
+  // rang 'lokal': kontrast i forhold til omgivelserne – en svag fisk i glat vand slår en stærk kant i siv og træer (små, svage fisk).
+  const idx = [], Rn = new Float32Array(N);
+  for (let i = 0; i < N; i++) if (R[i] > T0) { Rn[i] = rang === 'lokal' ? R[i] / (Math.sqrt(lokalVar[i]) + 0.5 * sigma) : R[i]; idx.push(i); }
+  idx.sort((p, q) => Rn[q] - Rn[p]);
   const taget = new Uint8Array(N), ud = [];
   for (const i of idx) {
     if (taget[i] || ud.length >= maks) continue;
