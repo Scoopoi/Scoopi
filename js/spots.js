@@ -49,7 +49,7 @@ export async function mount(el) {
 
   el.innerHTML = `
     <section class="card">
-      <h2>📏 Spots og wraps</h2>
+      <div class="trip-top"><h2>📏 Spots og wraps</h2><button type="button" class="ghost sm" id="sp-del">📤 Del spots</button></div>
       <label>Sø <input type="text" id="sp-sted" list="sp-steder" value="${esc(sted || '')}" autocomplete="off"></label>
       <label>Wraps med <select id="sp-wrap">${WRAPS.map((w) => `<option value="${w.id}" ${w.m === wrapM() ? 'selected' : ''}>${w.navn}</option>`).join('')}</select></label>
       <datalist id="sp-steder">${steder.map((s) => `<option value="${esc(s)}">`).join('')}</datalist>
@@ -76,6 +76,11 @@ export async function mount(el) {
       <p class="muted small">Sådan: sæt to wrap-pinde med én stang-længdes afstand, og vikl linen rundt om dem det antal gange, der står. Sigt i retningen (kompas) mod et fast punkt på den anden bred, og læg en klip på linen.</p>
     </section>`;
 
+  el.querySelector('#sp-del').onclick = async () => {
+    if (!her.length) { toast('Ingen spots eller pladser ved denne sø endnu'); return; }
+    const { visDelDialog } = await import('./deling.js');
+    visDelDialog({ sted, spotsAlene: true }, `Del spots og pladser ved ${sted}`);
+  };
   el.querySelector('#sp-sted').onchange = (e) => { sted = e.target.value.trim(); mount(el); };
   el.querySelector('#sp-wrap').onchange = (e) => { skriv('wrap-len', e.target.value); mount(el); };
   el.querySelector('#sp-aktiv')?.addEventListener('change', (e) => { skriv(aktivNøgle, e.target.value); mount(el); });

@@ -73,6 +73,7 @@ export async function mount(el, gemte) {
         <label class="filter">Sø <select id="sted">${steder.map((s) => `<option ${s === valgtSted ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></label>
         <label class="filter">Dato <select id="dato"><option value="alle">Alle datoer</option>${datoer.map((d) => `<option value="${d}" ${d === valgtDato ? 'selected' : ''}>${datoTekst(d)}</option>`).join('')}</select></label>
       </div>
+      <div class="row-btns"><button type="button" class="ghost sm" id="del-kort">📤 Del søkortet</button></div>
       <div class="kpis">
         <div><b>${ialt}</b><span>karper${maaske ? ` (${maaske} måske)` : ' (estimat)'}</span></div>
         <div><b>${svømmer}</b><span>svømmer</span></div>
@@ -94,6 +95,7 @@ export async function mount(el, gemte) {
     <section class="card"><h2>Flest karper</h2><div id="top"></div></section>`;
 
   el.querySelector('#sted').onchange = (e) => { valgtSted = e.target.value; mount(el, gemte); };
+  el.querySelector('#del-kort').onclick = async () => { const { visDelDialog } = await import('./deling.js'); visDelDialog({ sted: valgtSted, dato: valgtDato }, `Del søkortet over ${valgtSted}`); };
   el.querySelector('#dato').onchange = (e) => { valgtDato = e.target.value; mount(el, gemte); };
   el.querySelectorAll('[data-felt]').forEach((b) => b.onclick = () => { felt = +b.dataset.felt; mount(el, gemte); });
 

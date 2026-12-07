@@ -500,3 +500,8 @@ select:disabled { opacity: .5; }
 .hevc-del progress { width: 100%; }
 #ramme-img { width: 100%; border-radius: 10px; background: #000; margin-top: 8px; max-height: 60vh; object-fit: contain; display: block; }
 #ramme-seek { width: 100%; }
+
+/* Deling */
+.del-top { margin: 4px 0; }
+.del-boks label { display: block; margin: 8px 0; }
+.del-boks .actions { display: flex; gap: 8px; justify-content: flex-end; }
