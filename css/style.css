@@ -505,3 +505,8 @@ select:disabled { opacity: .5; }
 .del-top { margin: 4px 0; }
 .del-boks label { display: block; margin: 8px 0; }
 .del-boks .actions { display: flex; gap: 8px; justify-content: flex-end; }
+
+/* Højde over vandet og klarhed */
+.hv-boks { margin: 8px 0; }
+.hv-boks summary b { font-weight: 600; }
+.kort-input { width: 5em !important; display: inline-block !important; }
