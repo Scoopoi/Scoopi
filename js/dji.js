@@ -27,9 +27,10 @@ export function parseSRT(text) {
     const yaw = tal(/gb_yaw\s*:\s*(-?[\d.]+)/i, b) ?? tal(/\byaw\s*:\s*(-?[\d.]+)/i, b);
     const pitch = tal(/gb_pitch\s*:\s*(-?[\d.]+)/i, b);
     const zoom = tal(/dzoom_ratio\s*:\s*([\d.]+)/i, b) ?? tal(/dzoom\s*:\s*([\d.]+)/i, b);
-    const dt = b.match(/(\d{4})[-.](\d{2})[-.](\d{2})\s+(\d{1,2}):(\d{2})/); // DJI skriver dato og klokkeslæt
+    const dt = b.match(/(\d{4})[-.](\d{2})[-.](\d{2})\s+(\d{1,2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,3}))?)?/); // DJI skriver dato og klokkeslæt
     ud.push({ t0: tid(t[1]), t1: tid(t[2]), lat, lon, alt, yaw, pitch, zoom,
-      ...(dt ? { dato: `${dt[1]}-${dt[2]}-${dt[3]}`, kl: `${dt[4].padStart(2, '0')}:${dt[5]}` } : {}) });
+      ...(dt ? { dato: `${dt[1]}-${dt[2]}-${dt[3]}`, kl: `${dt[4].padStart(2, '0')}:${dt[5]}`,
+        abs: Date.UTC(+dt[1], +dt[2] - 1, +dt[3], +dt[4], +dt[5], +(dt[6] || 0), +((dt[7] || '0').padEnd(3, '0'))) / 1000 } : {}) });
   }
   return ud.filter((e) => e.lat != null && e.lon != null && !(e.lat === 0 && e.lon === 0));
 }

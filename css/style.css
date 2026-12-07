@@ -482,3 +482,14 @@ select:disabled { opacity: .5; }
 .vk-liste li { padding: 6px 0; border-bottom: 1px solid var(--line); }
 .sw-stiplet { border: 1px dashed #999; background: transparent !important; }
 .filtre { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+
+/* Flere videoer fra samme flyvning */
+.klip-boks { border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; margin: 10px 0; background: var(--bg); }
+.klip-boks h3 { margin: 4px 0; }
+.klip-liste { padding-left: 20px; margin: 6px 0; }
+.klip-liste li { padding: 6px 0; border-bottom: 1px solid var(--line); }
+.klip-liste li.aktiv > div:first-child b { color: var(--brand); }
+@media (prefers-color-scheme: dark) { .klip-liste li.aktiv > div:first-child b { color: var(--accent); } }
+.klip-liste li.klip-sum { list-style: none; border: 0; margin-left: -20px; }
+.klip-spoerg { border: 2px solid var(--guld, #f2c14e); border-radius: 10px; padding: 8px 12px; margin: 8px 0; }
+.klip-spoerg p { margin: 4px 0 8px; }

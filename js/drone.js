@@ -8,7 +8,7 @@ import * as spotsSide from './spots.js';
 import * as varmekort from './varmekort.js';
 import { hentSpots, gemSpot } from './spots.js';
 import { klassificer, andele, findSpots, tegnOverlay, tegnSpots, tjekFoderplads, STANDARD as GRODE_STD } from './grode.js';
-import { placer, bevægelse, vælgTider, tegnMosaik, pilXY } from './mosaik.js';
+import { placer, bevægelse, vælgTider, tegnMosaik, pilXY, kropFarve, halvBillede } from './mosaik.js';
 import { lasExif } from './exif.js';
 import { hentManglende } from './vejr.js';
 import { kandidater } from './karpefinder.js';
@@ -20,7 +20,9 @@ let state = null; // { canvas-data, markers, settings ... }
 let srt = null; // indlæst .SRT for den aktuelle video
 let kilde = null; // { type: 'video'|'billede', bredde, meta }
 let fane = 'tael';
-let flyvning = null; // { billeder: [{ t, blob, url, w, h, w0, meta, markers }], aktiv }
+let flyvning = null; // { billeder: [{ t, tAbs, klip, blob, url, w, h, w0, meta, markers }], aktiv }
+let klip = []; // videoer fra samme flyvning: { navn, fil, url, srt, srtNavn, start, dur, w0, h0 }
+let aktivKlip = 0, klipSpurgt = false;
 const STR = [[0, 50, 'Under 50 cm', '#4fc3f7'], [50, 70, '50–70 cm', '#81c784'], [70, 90, '70–90 cm', '#ffb74d'], [90, 999, 'Over 90 cm', '#e57373']];
 export const størrelsesKlasse = (cm) => STR.find(([a, b]) => cm >= a && cm < b) || null;
 export { STR };
@@ -49,15 +51,29 @@ export async function mount(view) {
   dv.innerHTML = `
     <section class="card">
       <h2>Tæl karper fra drone</h2>
-      <p class="muted small">Vælg en drone-video eller et billede. Analysen sker her på enheden, og videoen bliver ikke uploadet. Det virker bedst på PC og med billeder taget lige ovenfra.</p>
+      <p class="muted small">Vælg en drone-video eller et billede. Analysen sker her på enheden, og videoen bliver ikke uploadet. Det virker bedst på PC og med billeder taget lige ovenfra. Du kan vælge flere videoer og deres .SRT-filer på én gang.</p>
       <label class="file-btn">
         <input type="file" id="fil" accept="video/*,image/*,.srt,.SRT" multiple>
         <span>📂 Vælg video eller billede</span>
       </label>
       <label class="file-btn small-file">
-        <input type="file" id="srtfil" accept=".srt,.SRT,text/plain,application/x-subrip">
+        <input type="file" id="srtfil" accept=".srt,.SRT,text/plain,application/x-subrip" multiple>
         <span>📄 Tilføj .SRT-fil til videoen (højde og GPS)</span>
       </label>
+      <div id="klip-boks" class="klip-boks" hidden>
+        <h3>🎞️ Videoer fra flyvningen</h3>
+        <ol id="klip-liste" class="klip-liste"></ol>
+        <div id="klip-spoerg" class="klip-spoerg">
+          <p><b>Har du flere videoer fra samme flyvning?</b> DJI deler lange optagelser op i flere filer, og måske har du stoppet og startet optagelsen undervejs. Tilføj dem (gerne med .SRT-filerne), så analyseres hele flyvningen samlet.</p>
+          <div class="row-btns">
+            <label class="file-btn"><input type="file" id="klip-mere" accept="video/*,.srt,.SRT" multiple><span>➕ Ja, tilføj flere videoer</span></label>
+            <button type="button" class="ghost sm" id="klip-nej">Nej, det er alt</button>
+          </div>
+        </div>
+        <div class="row-btns" id="klip-efter" hidden>
+          <label class="file-btn small-file"><input type="file" id="klip-mere2" accept="video/*,.srt,.SRT" multiple><span>➕ Tilføj video fra flyvningen</span></label>
+        </div>
+      </div>
       <p class="muted small" id="srt-txt">Tip: Slå <b>Video-undertekster</b> til i DJI Fly (kamera-indstillinger), så gemmer dronen en .SRT-fil ved hver video. Flyv med kameraet lige ned (-90°) og 1x zoom.</p>
       <p class="error" id="fil-err" hidden></p>
 
@@ -173,7 +189,7 @@ function item(d) {
       <img alt="" data-img="${d.id}">
       <div>
         <b>🧩 Søkort-mosaik</b> · ${d.count} karper${d.bevæger ? ` · ${d.bevæger} svømmer` : ''}${d.bounds ? ' <span class="tag">📍 på søkort</span>' : ''}<br>
-        <span class="muted small">${esc(d.place || 'Uden sted')} · ${datoTekst(d.date)}${d.kl ? ` kl. ${d.kl}` : ''} · ${d.billeder} billeder</span>
+        <span class="muted small">${esc(d.place || 'Uden sted')} · ${datoTekst(d.date)}${d.kl ? ` kl. ${d.kl}` : ''} · ${d.billeder} billeder${d.videoer > 1 ? ` fra ${d.videoer} videoer` : ''}</span>
         <div class="row-btns"><button type="button" class="ghost sm" data-open="${d.id}">Vis</button>
         <button type="button" class="ghost sm danger" data-del="${d.id}">Slet</button></div>
       </div>
@@ -212,53 +228,137 @@ function bindList(view, gemte, root) {
   });
 }
 
+const erSrt = (f) => /\.srt$/i.test(f.name);
+const erVideo = (f) => !erSrt(f) && (f.type.startsWith('video/') || /\.(mp4|mov|m4v|webm|mkv)$/i.test(f.name));
+const grund = (n) => n.replace(/\.[^.]+$/, '').toLowerCase();
+const mmss = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+
 function bindUpload(view) {
   const $ = (s) => view.querySelector(s);
   const video = $('#video');
   const err = $('#fil-err');
-  let videoUrl = null;
 
-  const visSrt = () => {
-    $('#srt-txt').innerHTML = srt?.length
-      ? `✅ SRT indlæst: ${srt.length} målinger, højde ${fmt(srt[0].alt, 1)} m${srt.some((x) => x.yaw != null) ? ', med retning' : ''}.`
-      : $('#srt-txt').innerHTML;
-  };
-  const lasSrt = async (f) => {
-    const e = parseSRT(await f.text());
-    if (!e.length) { visFejl2('SRT-filen indeholder ingen GPS-data.'); return; }
-    srt = e; visSrt();
-  };
   const visFejl2 = (msg) => { err.textContent = msg; err.hidden = false; };
-  $('#srtfil').onchange = (e) => { if (e.target.files[0]) lasSrt(e.target.files[0]); };
-  $('#fil').onchange = async (e) => {
-    const filer = [...e.target.files];
-    const sf = filer.find((x) => /\.srt$/i.test(x.name));
-    const f = filer.find((x) => !/\.srt$/i.test(x.name));
+  const visFejl = (msg) => { err.textContent = msg; err.hidden = false; $('#video-wrap').hidden = true; };
+  const visSrt = () => {
+    const k = klip[aktivKlip];
+    $('#srt-txt').innerHTML = srt?.length
+      ? `✅ SRT indlæst${klip.length > 1 ? ` for video ${aktivKlip + 1}` : ''}: ${srt.length} målinger, højde ${fmt(srt[0].alt, 1)} m${srt.some((x) => x.yaw != null) ? ', med retning' : ''}.`
+      : k ? 'Har du .SRT-filen til videoen, så tilføj den for højde og GPS.' : $('#srt-txt').innerHTML;
+  };
+  const læsSrtFil = async (f) => { const e = parseSRT(await f.text()); if (!e.length) { visFejl2(`${f.name} indeholder ingen GPS-data.`); return null; } return e; };
+
+  // Læg videoer og .SRT-filer til flyvningen. SRT parres med videoen med samme filnavn (DJI_0012.MP4 ↔ DJI_0012.SRT).
+  const tilføj = async (filer, { ny = false } = {}) => {
     err.hidden = true;
-    if (sf) await lasSrt(sf);
-    if (!f) return;
-    if (videoUrl) URL.revokeObjectURL(videoUrl);
-    if (f.type.startsWith('image/')) {
-      $('#video-wrap').hidden = true;
-      const meta = await lasBilledeData(f).catch(() => null);
-      const exif = await lasExif(f).catch(() => null);
+    if (ny) { klip.forEach((k) => URL.revokeObjectURL(k.url)); klip = []; aktivKlip = 0; klipSpurgt = false; }
+    for (const f of filer.filter(erVideo)) {
+      if (klip.some((k) => k.navn === f.name && k.fil.size === f.size)) continue; // samme fil to gange
+      klip.push({ navn: f.name, fil: f, url: URL.createObjectURL(f), srt: null, srtNavn: null, start: null, dur: null });
+    }
+    for (const f of filer.filter(erSrt)) {
+      const k = klip.find((x) => grund(x.navn) === grund(f.name)) || klip.find((x) => !x.srt);
+      if (!k) continue;
+      const e = await læsSrtFil(f);
+      if (e) { k.srt = e; k.srtNavn = f.name; k.start = e.find((x) => x.abs != null)?.abs ?? null; }
+    }
+    // Varighed og størrelse
+    await Promise.all(klip.filter((k) => k.dur == null).map((k) => new Promise((ok) => {
+      const v = document.createElement('video'); v.preload = 'metadata'; v.muted = true;
+      v.onloadedmetadata = () => { k.dur = v.duration; k.w0 = v.videoWidth; k.h0 = v.videoHeight; ok(); };
+      v.onerror = () => { k.dur = 0; k.fejl = true; ok(); };
+      v.src = k.url;
+    })));
+    // Rækkefølge: efter tidspunktet i .SRT, ellers efter filnavn
+    const aktivNavn = klip[aktivKlip]?.navn;
+    klip.sort((a, b) => (a.start != null && b.start != null ? a.start - b.start : a.navn.localeCompare(b.navn, 'da', { numeric: true })));
+    aktivKlip = Math.max(0, klip.findIndex((k) => k.navn === aktivNavn));
+    visKlip();
+    if (klip.length) vælgKlip(aktivKlip);
+  };
+
+  const visKlip = () => {
+    const boks = $('#klip-boks');
+    boks.hidden = !klip.length;
+    $('#klip-spoerg').hidden = klipSpurgt;
+    $('#klip-efter').hidden = !klipSpurgt;
+    $('#fly-start').textContent = klip.length > 1 ? `▶ Analysér hele flyvningen (${klip.length} videoer)` : '▶ Analysér videoen';
+    const ialt = klip.reduce((s2, k) => s2 + (k.dur || 0), 0);
+    $('#klip-liste').innerHTML = klip.map((k, i) => `
+      <li class="${i === aktivKlip ? 'aktiv' : ''}">
+        <div><b>${esc(k.navn)}</b> <span class="muted small">${k.dur ? mmss(k.dur) : ''}${k.srt?.[0]?.kl ? ` · kl. ${k.srt[0].kl}` : ''}</span></div>
+        <div class="small">${k.fejl ? '⚠️ kan ikke afspilles i denne browser' : k.srt ? `✅ ${esc(k.srtNavn)}` : '⚠️ mangler .SRT (højde og GPS)'}</div>
+        <div class="row-btns">
+          ${i !== aktivKlip ? `<button type="button" class="ghost sm" data-kvis="${i}">▶ Vis</button>` : '<span class="small muted">Vises nu</span>'}
+          ${!k.srt ? `<label class="file-btn small-file"><input type="file" accept=".srt,.SRT,text/plain" data-ksrt="${i}"><span>📄 Tilføj .SRT</span></label>` : ''}
+          <button type="button" class="ghost sm danger" data-kfjern="${i}">✕</button>
+        </div>
+      </li>`).join('') + (klip.length > 1 ? `<li class="small muted klip-sum">I alt ${mmss(ialt)} video${klip.some((k) => !k.srt) ? ' – videoer uden .SRT kan ikke lægges på kortet' : ''}</li>` : '');
+    boks.querySelectorAll('[data-kvis]').forEach((b) => b.onclick = () => vælgKlip(+b.dataset.kvis));
+    boks.querySelectorAll('[data-kfjern]').forEach((b) => b.onclick = () => {
+      const k = klip.splice(+b.dataset.kfjern, 1)[0]; URL.revokeObjectURL(k.url);
+      if (!klip.length) { $('#video-wrap').hidden = true; srt = null; }
+      aktivKlip = Math.min(aktivKlip, klip.length - 1);
+      visKlip(); if (klip.length) vælgKlip(aktivKlip);
+    });
+    boks.querySelectorAll('[data-ksrt]').forEach((inp) => inp.onchange = async () => {
+      const k = klip[+inp.dataset.ksrt], f = inp.files[0]; if (!f) return;
+      const e = await læsSrtFil(f);
+      if (e) { k.srt = e; k.srtNavn = f.name; k.start = e.find((x) => x.abs != null)?.abs ?? null; }
+      await tilføj([]);
+    });
+  };
+
+  const vælgKlip = (i) => {
+    const k = klip[i]; if (!k) return;
+    aktivKlip = i; srt = k.srt;
+    if (video.src !== k.url) video.src = k.url;
+    $('#video-wrap').hidden = false;
+    visSrt();
+    $('#klip-liste').querySelectorAll('li').forEach((li, j) => li.classList.toggle('aktiv', j === i));
+    visKlip();
+  };
+
+  $('#srtfil').onchange = async (e) => {
+    const filer = [...e.target.files]; e.target.value = '';
+    if (!klip.length) { const x = await læsSrtFil(filer[0]); if (x) { srt = x; visSrt(); } return; }
+    // Uden tydeligt navn: til den video, der vises nu
+    for (const f of filer) {
+      const k = klip.find((x) => grund(x.navn) === grund(f.name)) || (filer.length === 1 ? klip[aktivKlip] : klip.find((x) => !x.srt));
+      const x = k && await læsSrtFil(f);
+      if (x) { k.srt = x; k.srtNavn = f.name; k.start = x.find((y) => y.abs != null)?.abs ?? null; }
+    }
+    await tilføj([]);
+  };
+  $('#fil').onchange = async (e) => {
+    const filer = [...e.target.files]; e.target.value = '';
+    err.hidden = true;
+    const billede = filer.find((x) => x.type.startsWith('image/'));
+    if (billede && !filer.some(erVideo)) {
+      $('#video-wrap').hidden = true; $('#klip-boks').hidden = true;
+      const meta = await lasBilledeData(billede).catch(() => null);
+      const exif = await lasExif(billede).catch(() => null);
       const img = new Image();
       img.onload = () => { kilde = { type: 'billede', meta: meta ? { ...meta, dato: exif?.date || null, kl: exif?.time || null } : exif?.date ? { dato: exif.date, kl: exif.time } : null }; analyseFra(view, img, img.naturalWidth, img.naturalHeight); URL.revokeObjectURL(img.src); };
       img.onerror = () => visFejl('Billedet kunne ikke åbnes.');
-      img.src = URL.createObjectURL(f);
-    } else {
-      if (!sf) { srt = null; $('#srt-txt').innerHTML = 'Har du .SRT-filen til videoen, så tilføj den for højde og GPS.'; }
-      videoUrl = URL.createObjectURL(f);
-      video.src = videoUrl;
-      $('#video-wrap').hidden = false;
-      video.onerror = () => visFejl('Videoen kan ikke afspilles i denne browser. DJI-droner optager tit i H.265/HEVC. Prøv Chrome på PC, slå H.264 til i dronen, eller tag et skærmbillede og upload det i stedet.');
-      video.onloadeddata = () => { $('#seek').value = 0; visTid(); };
+      img.src = URL.createObjectURL(billede);
+      return;
     }
+    if (filer.some(erVideo)) { srt = null; await tilføj(filer, { ny: true }); }
+    else if (filer.some(erSrt)) await tilføj(filer); // kun .SRT: læg til flyvningen
   };
-  const visFejl = (msg) => { err.textContent = msg; err.hidden = false; $('#video-wrap').hidden = true; };
+  const mere = async (e) => { const filer = [...e.target.files]; e.target.value = ''; if (!filer.length) return; klipSpurgt = true; await tilføj(filer); toast(`${klip.length} videoer i flyvningen`); };
+  $('#klip-mere').onchange = mere;
+  $('#klip-mere2').onchange = mere;
+  $('#klip-nej').onclick = () => { klipSpurgt = true; visKlip(); };
+  video.onerror = () => { if (video.src) visFejl('Videoen kan ikke afspilles i denne browser. DJI-droner optager tit i H.265/HEVC. Prøv Chrome på PC, slå H.264 til i dronen, eller tag et skærmbillede og upload det i stedet.'); };
+  video.onloadeddata = () => { $('#seek').value = 0; visTid(); };
+  // Er vi tilbage på siden med en flyvning i gang, så vis den igen
+  if (klip.length) { visKlip(); vælgKlip(aktivKlip); }
+
   const visTid = () => {
     const t = video.currentTime || 0;
-    $('#tid').textContent = `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')} / ${Math.floor((video.duration || 0) / 60)}:${String(Math.floor((video.duration || 0) % 60)).padStart(2, '0')}`;
+    $('#tid').textContent = `${klip.length > 1 ? `Video ${aktivKlip + 1} · ` : ''}${mmss(t)} / ${mmss(video.duration || 0)}`;
   };
   $('#seek').oninput = (e) => { if (video.duration) video.currentTime = (e.target.value / 1000) * video.duration; };
   video.ontimeupdate = () => { visTid(); if (video.duration) $('#seek').value = Math.round((video.currentTime / video.duration) * 1000); };
@@ -269,45 +369,64 @@ function bindUpload(view) {
     kilde = { type: 'video', meta: vedTid(srt, video.currentTime), sek: video.currentTime };
     analyseFra(view, video, video.videoWidth, video.videoHeight);
   };
+  const indlæs = (url) => new Promise((ok, fejl) => {
+    if (video.src === url && video.readyState >= 2) { ok(); return; }
+    video.onloadeddata = () => { video.onloadeddata = () => { $('#seek').value = 0; visTid(); }; ok(); };
+    video.onerror = () => fejl(new Error('kan ikke afspilles'));
+    video.src = url;
+  });
   let stop = false;
   $('#fly-stop').onclick = () => { stop = true; };
   $('#fly-start').onclick = async () => {
-    if (!video.videoWidth || !video.duration) { visFejl('Videoen er ikke klar endnu.'); return; }
+    if (!klip.length || !video.videoWidth) { visFejl('Videoen er ikke klar endnu.'); return; }
     stop = false;
     const valg = $('#fly-int').value, prog = $('#fly-prog'), txt = $('#fly-txt');
     $('#fly-start').disabled = true; $('#fly-stop').hidden = false; prog.hidden = false;
-    if (!srt) txt.textContent = 'Uden .SRT-fil kender appen ikke højden – størrelser kræver, at du skriver flyvehøjden bagefter.';
-    flyvning = { billeder: [] };
-    const w0 = video.videoWidth, h0 = video.videoHeight, sc = Math.min(1, MAX_W / w0);
-    const w = Math.round(w0 * sc), h = Math.round(h0 * sc);
-    const model0 = DRONER.find((d) => d.id === droneValg()) || DRONER[0];
-    let tider = [];
-    if (valg === 'auto' && srt?.length) tider = vælgTider(srt, video.duration, w, h, (e) => (e.alt ? meterPrPixel(e.alt, model0.hfov, w0) / sc : null), vedTid);
-    else {
-      const trin = valg === 'auto' ? 1 : +valg;
-      if (valg === 'auto') txt.textContent = 'Uden .SRT-fil tages et billede hvert sekund.';
-      for (let t = 0.5; t < video.duration; t += trin) tider.push(t);
-    }
-    const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
-    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    const brug = klip.filter((k) => !k.fejl && k.dur);
+    if (brug.some((k) => !k.srt)) txt.textContent = 'Uden .SRT-fil kender appen ikke højden – størrelser kræver, at du skriver flyvehøjden bagefter.';
+    flyvning = { billeder: [], klip: brug.map((k) => k.navn) };
     const model = DRONER.find((d) => d.id === droneValg()) || DRONER[0];
     const manuelHøjde = parseFloat(String(view.querySelector('#alt')?.value || '').replace(',', '.'));
-    for (let k = 0; k < tider.length && !stop; k++) {
-      const t = tider[k];
-      await new Promise((ok) => { video.onseeked = ok; video.currentTime = t; });
-      ctx.drawImage(video, 0, 0, w, h);
-      const meta = vedTid(srt, t);
-      const alt = meta?.alt ?? (Number.isFinite(manuelHøjde) ? manuelHøjde : null);
-      const mPrPx = alt ? meterPrPixel(alt, model.hfov, w0) / sc : null;
-      const len = mPrPx ? Math.max(8, Math.min(200, Math.round(0.65 / mPrPx))) : +view.querySelector('#len').value;
-      const markers = findMedModel(ctx.getImageData(0, 0, w, h).data, w, h, len, +view.querySelector('#sens').value, mPrPx);
-      const blob = await new Promise((ok) => cv.toBlob(ok, 'image/jpeg', 0.8));
-      flyvning.billeder.push({ t, blob, url: URL.createObjectURL(blob), w, h, w0, meta, alt, len, mPrPx,
-        markers });
-      prog.value = Math.round(((k + 1) / tider.length) * 100);
-      txt.textContent = `Billede ${k + 1} af ${tider.length} · ${flyvning.billeder.reduce((s2, b) => s2 + b.markers.length, 0)} mulige karper indtil nu`;
-      await new Promise((ok) => setTimeout(ok, 0)); // lad skærmen opdatere
+    // Tidspunkter i hver video (vælges før, så vi kan vise fremskridt for hele flyvningen)
+    const plan = brug.map((k) => {
+      const w0 = k.w0 || video.videoWidth, h0 = k.h0 || video.videoHeight, sc = Math.min(1, MAX_W / w0);
+      const w = Math.round(w0 * sc), h = Math.round(h0 * sc);
+      let tider = [];
+      if (valg === 'auto' && k.srt?.length) tider = vælgTider(k.srt, k.dur, w, h, (e) => (e.alt ? meterPrPixel(e.alt, model.hfov, w0) / sc : null), vedTid);
+      else { const trin = valg === 'auto' ? 1 : +valg; for (let t = 0.5; t < k.dur; t += trin) tider.push(t); }
+      return { k, w0, h0, sc, w, h, tider };
+    });
+    if (valg === 'auto' && brug.some((k) => !k.srt)) txt.textContent = 'Videoer uden .SRT-fil: et billede hvert sekund.';
+    const ialt = plan.reduce((s2, p) => s2 + p.tider.length, 0);
+    let nr = 0, forskud = 0; // uden tid i .SRT lægges videoerne efter hinanden
+    for (const [ki, p] of plan.entries()) {
+      if (stop) break;
+      try { await indlæs(p.k.url); } catch { continue; }
+      aktivKlip = klip.indexOf(p.k); srt = p.k.srt;
+      const cv = document.createElement('canvas'); cv.width = p.w; cv.height = p.h;
+      const ctx = cv.getContext('2d', { willReadFrequently: true });
+      for (const t of p.tider) {
+        if (stop) break;
+        await new Promise((ok) => { video.onseeked = ok; video.currentTime = t; });
+        ctx.drawImage(video, 0, 0, p.w, p.h);
+        const meta = vedTid(p.k.srt, t);
+        const alt = meta?.alt ?? (Number.isFinite(manuelHøjde) ? manuelHøjde : null);
+        const mPrPx = alt ? meterPrPixel(alt, model.hfov, p.w0) / p.sc : null;
+        const len = mPrPx ? Math.max(8, Math.min(200, Math.round(0.65 / mPrPx))) : +view.querySelector('#len').value;
+        const id = ctx.getImageData(0, 0, p.w, p.h);
+        const markers = findMedModel(id.data, p.w, p.h, len, +view.querySelector('#sens').value, mPrPx);
+        const blob = await new Promise((ok) => cv.toBlob(ok, 'image/jpeg', 0.8));
+        const tAbs = meta?.abs != null ? meta.abs + (t - meta.t0) : forskud + t;
+        flyvning.billeder.push({ t, tAbs, klip: ki, blob, url: URL.createObjectURL(blob), w: p.w, h: p.h, w0: p.w0, meta, alt, len, mPrPx, markers,
+          px: halvBillede(id.data, p.w, p.h) }); // lille kopi: bruges til at se, om en fisk har forladt sin plads
+        nr++;
+        prog.value = Math.round((nr / Math.max(1, ialt)) * 100);
+        txt.textContent = `${plan.length > 1 ? `Video ${ki + 1} af ${plan.length} · ` : ''}Billede ${nr} af ${ialt} · ${flyvning.billeder.reduce((s2, b) => s2 + b.markers.length, 0)} mulige karper indtil nu`;
+        await new Promise((ok) => setTimeout(ok, 0)); // lad skærmen opdatere
+      }
+      forskud += p.k.dur + 5;
     }
+    flyvning.billeder.sort((a, b) => a.tAbs - b.tAbs);
     // Læg billederne sammen og find fisk, der flytter sig
     flyvning.info = null;
     if (flyvning.billeder.length > 1) {
@@ -323,8 +442,9 @@ function bindUpload(view) {
       } catch (e) { console.warn('Placering fejlede', e); }
     }
     $('#fly-start').disabled = false; $('#fly-stop').hidden = true; prog.hidden = true;
-    txt.textContent = stop ? 'Stoppet. Du kan rette de billeder, der nåede at blive analyseret.' : 'Færdig! Gå billederne igennem nedenfor.';
+    txt.textContent = stop ? 'Stoppet. Du kan rette de billeder, der nåede at blive analyseret.' : `Færdig!${plan.length > 1 ? ` ${plan.length} videoer analyseret samlet.` : ''} Gå billederne igennem nedenfor.`;
     if (flyvning.info && !flyvning.info.matchet && flyvning.info.par) txt.textContent += ' Billederne kunne ikke matches – positionerne er kun fra GPS.';
+    visKlip();
     tegnFlyResultat(view);
     if (flyvning.billeder.length) visFlyBillede(view, 0);
   };
@@ -394,7 +514,7 @@ function tegnFlyResultat(view) {
     <div class="fly-grid">${flyvning.billeder.map((b, i) => `
       <button type="button" class="fly-b ${state?.flyIdx === i ? 'aktiv' : ''}" data-fb="${i}">
         <img src="${b.url}" alt="">
-        <span>${Math.floor(b.t / 60)}:${String(Math.floor(b.t % 60)).padStart(2, '0')} · ${tæl('sikker', b.markers)}✓ ${tæl('maaske', b.markers)}?${b.markers.some((m) => m.spor?.status === 'bevæger') ? ` <i class="groen">↗${b.markers.filter((m) => m.spor?.status === 'bevæger').length}</i>` : ''}</span>
+        <span>${flyvning.klip?.length > 1 ? `V${b.klip + 1} ` : ''}${Math.floor(b.t / 60)}:${String(Math.floor(b.t % 60)).padStart(2, '0')} · ${tæl('sikker', b.markers)}✓ ${tæl('maaske', b.markers)}?${b.markers.some((m) => m.spor?.status === 'bevæger') ? ` <i class="groen">↗${b.markers.filter((m) => m.spor?.status === 'bevæger').length}</i>` : ''}</span>
       </button>`).join('')}</div>`;
   el.querySelectorAll('[data-fb]').forEach((k) => k.onclick = () => visFlyBillede(view, +k.dataset.fb));
   el.querySelector('#bev-sikre')?.addEventListener('click', () => {
@@ -449,7 +569,7 @@ async function gemFlyvning(view, f) {
         ...(geo ? pixelTilGps(m.x, m.y, b.w, b.h, geo) : {}) })),
       geo: geo ? { ...geo, hjoerner: [[0, 0], [b.w, 0], [b.w, b.h], [0, b.h]].map(([x, y]) => pixelTilGps(x, y, b.w, b.h, geo)) } : null,
       grode: { andele: andele(gr), spots: gSpots },
-      kilde: { type: 'video', sek: b.t, flyvning: true }, width: b.w, height: b.h, image: b.blob, createdAt: now,
+      kilde: { type: 'video', sek: b.t, flyvning: true, video: flyvning.klip?.[b.klip] ?? null }, width: b.w, height: b.h, image: b.blob, createdAt: now,
     });
     n++;
   }
@@ -460,7 +580,7 @@ async function gemFlyvning(view, f) {
     await db.put('drone', {
       id: uid(), type: 'mosaik', flyId, date, kl, place, note: f.note.value.trim(),
       count: st.sikre + st.maaske, sikre: st.sikre, maaske: st.maaske, bevæger: flyvning.res?.bevæger || 0,
-      hovedretning: flyvning.res?.hovedretning || null, billeder: flyvning.billeder.length,
+      hovedretning: flyvning.res?.hovedretning || null, billeder: flyvning.billeder.length, videoer: flyvning.klip?.length || 1,
       bounds: mos.bounds, fisk: st.alle.filter((x) => x.lat != null).map((x) => ({ lat: +x.lat.toFixed(7), lon: +x.lon.toFixed(7), n: x.n, cm: x.cm, status: x.status, bevæger: x.bevæger, kurs: x.kurs != null ? Math.round(x.kurs) : null })),
       image: blob, width: mos.W, height: mos.H, createdAt: now,
     });
@@ -750,18 +870,6 @@ function findMedModel(data, w, h, len, sens, mPrPx) {
   return k.map((c) => ({ ...c, p: sandsynlighed(c.e) }))
     .filter((c) => c.p >= t)
     .map(({ e, ...c }) => ({ ...c, n: 1, status: 'maaske', cm: mPrPx ? Math.round(c.lengthPx * mPrPx * 100) : null, farve: kropFarve(data, w, h, c) }));
-}
-// Kroppens farve minus vandet ved siden af (bruges til at genkende samme fisk på næste billede)
-function kropFarve(data, w, h, c) {
-  const L = c.lengthPx || 20, dx = Math.cos(c.vinkel || 0), dy = Math.sin(c.vinkel || 0);
-  const k = [0, 0, 0], b = [0, 0, 0]; let nk = 0, nb = 0;
-  const læg = (arr, x, y) => { x = Math.round(x); y = Math.round(y); if (x < 0 || y < 0 || x >= w || y >= h) return 0; const i = (y * w + x) * 4; arr[0] += data[i]; arr[1] += data[i + 1]; arr[2] += data[i + 2]; return 1; };
-  for (let t = -L * 0.3; t <= L * 0.3; t += 2) {
-    nk += læg(k, c.x + t * dx, c.y + t * dy);
-    for (const sd of [L * 0.28, -L * 0.28]) nb += læg(b, c.x + t * dx - sd * dy, c.y + t * dy + sd * dx);
-  }
-  if (!nk || !nb) return null;
-  return k.map((v, i) => Math.round(v / nk - b[i] / nb));
 }
 
 const antal = () => state.markers.reduce((s, m) => s + m.n, 0);
